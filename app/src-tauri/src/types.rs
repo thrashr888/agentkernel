@@ -833,6 +833,30 @@ pub struct TemplateInfo {
     pub secrets: std::collections::BTreeMap<String, String>,
 }
 
+/// Server answer from `POST /sandboxes/{name}/open-in-rex`.
+#[cfg(target_os = "macos")]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct OpenInRexServer {
+    pub url: String,
+    pub alias: String,
+    pub key_proxy: bool,
+    pub ssh_config_changed: bool,
+    pub cert_expires_in_secs: u64,
+}
+
+/// What the app did after the server prepared the sandbox.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct OpenInRexResult {
+    pub url: String,
+    pub alias: String,
+    pub key_proxy: bool,
+    pub ssh_config_changed: bool,
+    /// "session" when Rex opened a new session on the saved host,
+    /// "add_host" when Rex is showing its servers to add the host.
+    pub opened: String,
+    pub copied: bool,
+}
+
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct LocalRexSandbox {
     pub name: String,

@@ -249,6 +249,26 @@ export function SandboxDetail() {
     },
   });
 
+  const openInRexMutation = useMutation({
+    mutationFn: () => api.openInRex(name ?? ""),
+    onMutate: () => {
+      return { toastId: toast("Setting up Rex…") };
+    },
+    onSuccess: (result, _vars, context) => {
+      const proxyNote = result.key_proxy
+        ? ""
+        : " This sandbox has no key proxy, so Claude inside it has no API key.";
+      const message =
+        result.opened === "session"
+          ? `Opened a Rex session on ${result.alias}.${proxyNote}`
+          : `In Rex, choose Add Remote Host and paste ${result.url}${result.copied ? " (copied)" : ""}.${proxyNote}`;
+      if (context?.toastId) toast.update(context.toastId, message, "success");
+    },
+    onError: (err: unknown, _vars, context) => {
+      if (context?.toastId) toast.update(context.toastId, err instanceof Error ? err.message : String(err), "error");
+    },
+  });
+
   const openTerminalMutation = useMutation({
     mutationFn: () => api.openTerminal(name ?? ""),
     onMutate: () => {
@@ -716,6 +736,18 @@ export function SandboxDetail() {
             onClick={() => openTerminalMutation.mutate()}
           >
             Open in external terminal
+            <ExternalLink className="h-3 w-3" />
+          </button>
+        )}
+        {isRunning && (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 text-xs text-blue-500 hover:underline disabled:opacity-50"
+            onClick={() => openInRexMutation.mutate()}
+            disabled={openInRexMutation.isPending}
+            title="Add this sandbox to Rex for Mac as a remote host"
+          >
+            {openInRexMutation.isPending ? "Opening in Rex…" : "Open in Rex"}
             <ExternalLink className="h-3 w-3" />
           </button>
         )}

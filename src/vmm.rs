@@ -23,6 +23,23 @@ use crate::validation;
 use crate::volume::{VolumeManager, VolumeMount};
 use anyhow::{Context, Result, bail};
 
+/// How long an Open in Rex client certificate lasts. Clicking again renews it.
+pub const OPEN_IN_REX_CERT_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// Result of preparing a sandbox as a Rex remote host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenInRex {
+    /// Address for Rex's Add Remote Host, such as `ssh://sandbox@ak-claude-bot`.
+    pub url: String,
+    /// SSH alias written to `~/.agentkernel/ssh/rex/<name>.conf`.
+    pub alias: String,
+    /// Whether SSH sessions go through the secret proxy.
+    pub key_proxy: bool,
+    /// Whether the Include line was just added to `~/.ssh/config`.
+    pub ssh_config_changed: bool,
+    pub cert_expires_in_secs: u64,
+}
+
 /// Error returned when a command exits with a non-zero exit code.
 /// Distinguished from infrastructure errors so HTTP handlers can return
 /// an appropriate status code (e.g. 409 instead of 500).
@@ -6144,6 +6161,248 @@ impl VmManager {
             ),
             _ => crate::backend::docker::get_container_ip(&container_name),
         }
+    }
+
+    /// Run an internal setup command in a running sandbox and return its raw result.
+    async fn exec_internal(
+        &mut self,
+        name: &str,
+        cmd: &[&str],
+        user: Option<&str>,
+    ) -> Result<crate::backend::ExecResult> {
+        if let Err(e) = self.hydrate_remote_runtime(name) {
+            eprintln!(
+                "Warning: failed to hydrate remote runtime for '{}': {}",
+                name, e
+            );
+        }
+        let sandbox = self
+            .running
+            .get_mut(name)
+            .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' is not running.", name))?;
+        let opts = crate::backend::ExecOptions {
+            user: user.map(str::to_string),
+            ..Default::default()
+        };
+        sandbox.exec_with_options(cmd, &opts).await
+    }
+
+    /// Start sshd inside a running Apple container, reached at its own
+    /// 192.168.x address. Nothing is published on the Mac's interfaces.
+    /// Returns without changes when managed sshd is already up.
+    #[cfg(target_os = "macos")]
+    async fn ensure_apple_sshd(&mut self, name: &str) -> Result<()> {
+        let ca_key_path = self.data_dir.join(format!("{}-ssh-ca.key", name));
+        if ca_key_path.exists() {
+            let ready = self
+                .exec_internal(name, &["sh", "-c", crate::ssh::DOCKER_SSHD_READY], None)
+                .await?;
+            if ready.exit_code == 0 {
+                return Ok(());
+            }
+        }
+
+        let has_sshd = self
+            .exec_internal(name, &["test", "-x", "/usr/sbin/sshd"], None)
+            .await?
+            .exit_code
+            == 0;
+        if !has_sshd {
+            let install = self
+                .exec_internal(
+                    name,
+                    &[
+                        "sh",
+                        "-c",
+                        "apk add --no-cache openssh-server >/dev/null 2>&1 || \
+                         (apt-get update -qq && apt-get install -y -qq openssh-server) >/dev/null 2>&1 || \
+                         yum install -y openssh-server >/dev/null 2>&1; test -x /usr/sbin/sshd",
+                    ],
+                    None,
+                )
+                .await?;
+            if install.exit_code != 0 {
+                bail!(
+                    "OpenSSH isn't in this sandbox and couldn't be installed. \
+                     Give the sandbox network access or use an image with openssh-server."
+                );
+            }
+        }
+
+        let ssh_cfg = crate::ssh::SshConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let (ca_priv, ca_pub) = crate::ssh::generate_ca_keypair()?;
+        let files = crate::ssh::docker_sshd_file_injections(&ca_pub, &ssh_cfg)?;
+        {
+            let sandbox = self
+                .running
+                .get_mut(name)
+                .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' is not running.", name))?;
+            sandbox.inject_files(&files).await?;
+        }
+        std::fs::write(&ca_key_path, ca_priv)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ca_key_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let start = self
+            .exec_internal(name, &["sh", "/tmp/start-sshd.sh"], None)
+            .await?;
+        crate::ssh::require_docker_sshd_start(start)
+    }
+
+    /// Prepare a running sandbox as a Rex for Mac remote host.
+    ///
+    /// Checks that Rex is in the image, makes sure sshd is reachable from this
+    /// Mac only, copies the secret proxy's settings (never a real key) into
+    /// SSH sessions, signs a fresh client certificate, and writes the
+    /// `ak-<name>` alias with a pinned host key.
+    pub async fn open_in_rex(&mut self, name: &str) -> Result<OpenInRex> {
+        use crate::backend::BackendType;
+        use crate::rex_open;
+
+        crate::validation::validate_sandbox_name(name)?;
+        let state = self
+            .sandboxes
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' not found", name))?;
+        if !self.is_running(name) {
+            bail!("Start the sandbox first. Open in Rex needs it running.");
+        }
+        let backend = state.backend.unwrap_or(self.backend);
+
+        let (host, port) = match backend {
+            BackendType::Docker => {
+                self.require_rex(name).await?;
+                if !state.ssh_enabled {
+                    bail!(
+                        "SSH is off for this Docker sandbox, and Docker can't add it to a running \
+                         container. Recreate the sandbox with SSH on."
+                    );
+                }
+                let snapshot = state.clone();
+                let url = tokio::task::spawn_blocking(move || {
+                    crate::ssh::sandbox_ssh_url_for_state(&snapshot)
+                })
+                .await
+                .context("SSH address lookup stopped")??;
+                let port = url
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .context("Could not read the SSH port")?;
+                ("127.0.0.1".to_string(), port)
+            }
+            #[cfg(target_os = "macos")]
+            BackendType::Apple => {
+                // Check for Rex before installing anything.
+                self.require_rex(name).await?;
+                self.ensure_apple_sshd(name).await?;
+                let ip = self
+                    .get_container_ip(name)
+                    .context("Couldn't find the container's IP address")?;
+                let parsed: std::net::IpAddr =
+                    ip.parse().context("Container IP address is not valid")?;
+                if !parsed.is_ipv4() || parsed.is_loopback() || parsed.is_unspecified() {
+                    bail!("Unexpected container IP address {ip}");
+                }
+                (ip, 22)
+            }
+            other => bail!(
+                "Open in Rex works with Docker and Apple sandboxes for now, not {}.",
+                other
+            ),
+        };
+
+        // Proxy env for SSH sessions: addresses, CA paths and placeholders only.
+        let env_out = self.exec_internal(name, &["env", "-0"], None).await?;
+        if env_out.exit_code != 0 {
+            bail!("Couldn't read the sandbox environment");
+        }
+        let env = rex_open::parse_env0(&env_out.stdout);
+        let proxied = rex_open::has_proxy(&env);
+        let block = rex_open::sshd_setenv_block(&env);
+        let apply = self
+            .exec_internal(
+                name,
+                &["sh", "-c", rex_open::SSHD_APPLY_SCRIPT, "sh", &block],
+                Some("root"),
+            )
+            .await?;
+        if apply.exit_code != 0 {
+            bail!(
+                "Couldn't pass the key proxy settings to SSH sessions: {}",
+                apply.stderr.trim()
+            );
+        }
+
+        let host_key = self
+            .exec_internal(
+                name,
+                &["cat", "/etc/ssh/ssh_host_ed25519_key.pub"],
+                Some("root"),
+            )
+            .await?;
+        if host_key.exit_code != 0 {
+            bail!("Couldn't read the sandbox's SSH host key");
+        }
+
+        let ca_key_path = self.data_dir.join(format!("{}-ssh-ca.key", name));
+        let ca_private_key = std::fs::read_to_string(&ca_key_path)
+            .with_context(|| format!("No SSH CA key for '{name}'. Recreate it with SSH on."))?;
+        let (client_private, client_public) = crate::ssh::generate_client_keypair()?;
+        let cert = crate::ssh::sign_client_key_local(
+            &ca_private_key,
+            &client_public,
+            &[rex_open::SSH_USER],
+            OPEN_IN_REX_CERT_TTL_SECS,
+        )?;
+
+        let home = dirs::home_dir().context("No home directory")?;
+        let paths = rex_open::RexPaths::for_home(&home, name);
+        let ssh_config_changed = rex_open::write_host_files(
+            &paths,
+            &rex_open::HostFiles {
+                name,
+                host: &host,
+                port,
+                host_key: host_key.stdout.trim(),
+                client_private_key: &client_private,
+                client_cert: &cert,
+            },
+        )?;
+
+        log_event(AuditEvent::SshConnected {
+            sandbox: name.to_string(),
+            host_port: port,
+            ssh_user: rex_open::SSH_USER.to_string(),
+        });
+
+        Ok(OpenInRex {
+            url: rex_open::rex_url(name),
+            alias: rex_open::host_alias(name),
+            key_proxy: proxied,
+            ssh_config_changed,
+            cert_expires_in_secs: OPEN_IN_REX_CERT_TTL_SECS,
+        })
+    }
+
+    async fn require_rex(&mut self, name: &str) -> Result<()> {
+        let check = self
+            .exec_internal(name, &["sh", "-c", crate::rex_open::REX_CHECK_SCRIPT], None)
+            .await?;
+        if check.exit_code != 0 {
+            bail!(
+                "Rex isn't installed in this sandbox. Rex for Mac needs the `rex` binary inside \
+                 the sandbox at /usr/bin/rex. Use an image with Rex, such as the claude-rex image, \
+                 or install it from https://www.superlogical.com/rex/docs/linux/installation"
+            );
+        }
+        Ok(())
     }
 
     /// Get the data directory path.

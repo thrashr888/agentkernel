@@ -138,6 +138,15 @@ export interface PreparedRexSandbox {
   status: "open" | "reopenable" | "unavailable";
 }
 
+export interface OpenInRexResult {
+  url: string;
+  alias: string;
+  key_proxy: boolean;
+  ssh_config_changed: boolean;
+  opened: "session" | "add_host";
+  copied: boolean;
+}
+
 export interface LocalRexSandbox {
   name: string;
   rex_url: string;
