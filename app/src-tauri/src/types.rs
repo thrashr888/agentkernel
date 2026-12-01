@@ -834,6 +834,7 @@ pub struct TemplateInfo {
 }
 
 /// Server answer from `POST /sandboxes/{name}/open-in-rex`.
+#[cfg(target_os = "macos")]
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct OpenInRexServer {
     pub url: String,
