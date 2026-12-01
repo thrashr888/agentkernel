@@ -33,6 +33,7 @@ pub mod permissions;
 mod pool;
 pub mod proxy;
 pub mod proxy_hooks;
+pub mod rex_open;
 pub mod rootfs;
 pub mod sandbox_pool;
 #[allow(dead_code)]

@@ -3,6 +3,39 @@
 Add the sandbox as a **Remote Host** in Rex for Mac. Its sidebar section opens
 terminals inside the sandbox, not on the Mac running AgentKernel.
 
+## One click: Open in Rex
+
+In the AgentKernel app on a Mac, open a running sandbox and choose
+**Open in Rex**, next to **Open in external terminal**. It works with
+Docker sandboxes created with SSH on, and with Apple container sandboxes.
+The app must be using its own local server.
+
+What it does:
+
+- Checks that the sandbox has Rex at `/usr/bin/rex`. If it doesn't, it says
+  so and changes nothing. Get Rex from
+  [Superlogical](https://www.superlogical.com/rex/docs/linux/installation).
+- Apple sandboxes: starts OpenSSH inside the container (installing it if
+  needed) and connects to the container's own `192.168.x` address. Nothing
+  is published on the Mac's network interfaces.
+- Docker sandboxes: uses the loopback SSH port AgentKernel already
+  verified.
+- Copies the secret proxy settings into SSH sessions, so `claude` in a Rex
+  terminal reaches Anthropic through the proxy. Only the proxy address, its
+  CA bundle and the `ak-proxy-managed` placeholder are copied, never a real
+  key.
+- Signs a 24-hour client certificate and writes the alias
+  `ak-<sandbox>` to `~/.agentkernel/ssh/rex/<sandbox>.conf`, with the
+  sandbox's host key pinned. The first time, it adds
+  `Include ~/.agentkernel/ssh/rex/*.conf` to the top of `~/.ssh/config`,
+  after saving a `config.bak-agentkernel-*` copy.
+- Copies `ssh://sandbox@ak-<sandbox>` and opens Rex's server list. Choose
+  **Add Remote Host**, paste, and open a terminal under the new host. Once
+  the host is saved, **Open in Rex** opens a new session on it instead.
+
+Click **Open in Rex** again to renew the certificate, or after the sandbox
+restarts.
+
 ## Local Mac app: no published ports
 
 Use this opt-in route on Apple Silicon with AgentKernel for Mac **v0.21.3 or

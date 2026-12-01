@@ -1,4 +1,4 @@
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use std::time::Duration;
 
 use crate::types::*;
@@ -123,6 +123,32 @@ impl ApiClient {
     }
 
     /// Only called by the matching app-owned Unix control command.
+    /// Only called over the app-owned Unix control socket.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn open_in_rex(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<crate::types::OpenInRexServer> {
+        if !valid_local_rex_name(name) {
+            anyhow::bail!("Invalid sandbox name.");
+        }
+        let result: crate::types::OpenInRexServer = self
+            .request_with_timeout(
+                reqwest::Method::POST,
+                &format!("/sandboxes/{name}/open-in-rex"),
+                None::<&()>,
+                // Installing OpenSSH in an Apple container can take a while.
+                Some(Duration::from_secs(180)),
+            )
+            .await?;
+        let expected_alias = format!("ak-{name}");
+        if result.alias != expected_alias || result.url != format!("ssh://sandbox@{expected_alias}")
+        {
+            anyhow::bail!("Server returned an unexpected Rex address.");
+        }
+        Ok(result)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) async fn create_local_rex(&self, name: &str) -> anyhow::Result<LocalRexSandbox> {
         if !valid_local_rex_name(name) {

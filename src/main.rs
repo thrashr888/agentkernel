@@ -57,6 +57,7 @@ mod proxy_hooks;
 #[cfg(feature = "enterprise")]
 mod quota;
 mod receipt;
+mod rex_open;
 mod rootfs;
 mod runtime;
 mod sandbox_pool;

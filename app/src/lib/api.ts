@@ -10,6 +10,7 @@ import type {
   DetachedLogsResponse,
   CreateSandboxRequest,
   LocalRexSandbox,
+  OpenInRexResult,
   PreparedRexSandbox,
   TemplateInfo,
   Settings,
@@ -84,6 +85,7 @@ export const api = {
   getSandboxLogs: (name: string) =>
     invoke<AuditLogEntry[]>("get_sandbox_logs", { name }),
   openTerminal: (name: string) => invoke<void>("open_terminal", { name }),
+  openInRex: (name: string) => invoke<OpenInRexResult>("open_in_rex", { name }),
   quickstartAgent: (agent: string, name: string) =>
     invoke<string>("quickstart_agent", { agent, name }),
   exportSandbox: (name: string) =>
