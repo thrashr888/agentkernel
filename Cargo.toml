@@ -33,7 +33,7 @@ hyperlight = ["dep:hyperlight-wasm"]
 docker-rex-local = ["dep:socket2"]
 kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:schemars", "dep:serde_yaml"]
 nomad = []
-enterprise = ["dep:cedar-policy", "dep:ed25519-dalek", "dep:jsonwebtoken"]
+enterprise = ["dep:cedar-policy", "dep:jsonwebtoken"]
 
 [dependencies]
 rpassword = "7"
@@ -69,9 +69,8 @@ futures = "0.3"
 
 # SSH support (CA key generation and client key signing). Keep the existing key
 # formats, but use alloc APIs: std pulls dormant RSA dependencies into Cargo.lock.
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519", "getrandom"] }
+ssh-key = { version = "0.7", default-features = false, features = ["alloc", "ecdsa", "ed25519", "getrandom"] }
 # Preserve wiping of SSH signing-key temporaries independently of JWT features.
-ssh-ed25519-dalek = { package = "ed25519-dalek", version = "2", default-features = false, features = ["zeroize"] }
 rand = "0.10"
 ring = "0.17"
 hex = "0.4"
@@ -100,7 +99,8 @@ reqwest = { version = "0.13", default-features = false, features = ["charset", "
 # Nomad backend (optional, behind "nomad" feature flag)
 # Enterprise policy engine (optional, behind "enterprise" feature)
 cedar-policy = { version = "4", optional = true }
-ed25519-dalek = { version = "3", features = ["rand_core"], optional = true }
+# Also keeps zeroize on for the SSH signing keys ssh-key uses.
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "rand_core", "zeroize"] }
 # Use AWS-LC to avoid the unpatched rsa crate advisory (RUSTSEC-2023-0071).
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"], optional = true }
 webpki-roots = "1.0.6"

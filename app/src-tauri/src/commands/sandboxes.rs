@@ -79,6 +79,121 @@ pub async fn local_rex_available(
     Ok(false)
 }
 
+/// Set a running sandbox up as a Rex remote host and bring Rex forward.
+///
+/// The server (over the app-owned Unix socket) writes the `ak-<name>` SSH
+/// alias and copies the key proxy into SSH sessions. Rex has no link for
+/// adding a host, so the app copies the address and opens Rex's server list,
+/// or opens a new session if the host is already saved in Rex.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_in_rex(
+    name: String,
+    install_rex: Option<bool>,
+    state: State<'_, AppState>,
+    server: State<'_, super::server::ServerProcess>,
+) -> Result<crate::types::OpenInRexResult, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let client = server.managed_ssh_client(&state).ok_or(
+            "Open in Rex needs the app-managed local server. Switch to it in the server menu.",
+        )?;
+        let prepared = client
+            .open_in_rex(&name, install_rex.unwrap_or(false))
+            .await
+            .map_err(|e| e.to_string())?;
+        if prepared.status == "rex_missing" {
+            return Ok(crate::types::OpenInRexResult {
+                url: prepared.url,
+                alias: prepared.alias,
+                key_proxy: false,
+                ssh_config_changed: false,
+                opened: "rex_missing".into(),
+                copied: false,
+            });
+        }
+        let copied = copy_to_clipboard(&prepared.url);
+        let opened = open_rex_for(&prepared.alias)?;
+        Ok(crate::types::OpenInRexResult {
+            url: prepared.url,
+            alias: prepared.alias,
+            key_proxy: prepared.key_proxy,
+            ssh_config_changed: prepared.ssh_config_changed,
+            opened,
+            copied,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (name, install_rex, state, server);
+        Err("Open in Rex is only available on macOS.".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let wrote = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    child.wait().is_ok_and(|status| status.success()) && wrote
+}
+
+/// Open a session on the saved Rex host, or show Rex's servers to add it.
+#[cfg(target_os = "macos")]
+fn open_rex_for(alias: &str) -> Result<String, String> {
+    // The alias is `ak-` plus a validated sandbox name, so it is safe to
+    // place inside an AppleScript string.
+    if !alias
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return Err("Invalid Rex host alias.".into());
+    }
+    let script = format!(
+        "tell application \"Rex\"\n\
+         \tactivate\n\
+         \ttry\n\
+         \t\tset h to first host whose name contains \"{alias}\"\n\
+         \t\tnew session on h\n\
+         \t\treturn \"session\"\n\
+         \ton error\n\
+         \t\treturn \"add_host\"\n\
+         \tend try\n\
+         end tell"
+    );
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output();
+    let session = matches!(&output, Ok(out) if out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() == "session");
+    if session {
+        return Ok("session".into());
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("rex://settings/servers")
+        .status()
+        .map_err(|e| format!("Couldn't open Rex: {e}"))?;
+    if !status.success() {
+        let fallback = std::process::Command::new("/usr/bin/open")
+            .args(["-b", "com.superlogical.rex"])
+            .status()
+            .map_err(|e| format!("Couldn't open Rex: {e}"))?;
+        if !fallback.success() {
+            return Err(
+                "Rex for Mac isn't installed. Get it from https://www.superlogical.com/rex".into(),
+            );
+        }
+    }
+    Ok("add_host".into())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn create_local_rex(
     name: String,
