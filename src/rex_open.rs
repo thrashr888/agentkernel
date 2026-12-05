@@ -129,6 +129,19 @@ done
 exit 3
 "#;
 
+/// Installs the Rex binary (no services) from Superlogical's stable channel.
+/// Fetches curl first when the image lacks it, as on Alpine.
+pub const REX_INSTALL_SCRIPT: &str = r#"set -e
+if ! command -v curl >/dev/null 2>&1; then
+  if command -v apk >/dev/null 2>&1; then apk add --no-cache curl >/dev/null
+  elif command -v apt-get >/dev/null 2>&1; then apt-get update -qq >/dev/null && apt-get install -y -qq curl ca-certificates >/dev/null
+  elif command -v dnf >/dev/null 2>&1; then dnf install -y -q curl >/dev/null
+  else echo "No curl and no package manager to install it." >&2; exit 4
+  fi
+fi
+curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel stable
+"#;
+
 /// Validate the guest's ed25519 host public key and return `type key`.
 pub fn parse_host_key(pubkey: &str) -> Result<String> {
     let mut parts = pubkey.split_whitespace();

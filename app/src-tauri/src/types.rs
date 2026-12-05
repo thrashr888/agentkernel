@@ -842,6 +842,13 @@ pub struct OpenInRexServer {
     pub key_proxy: bool,
     pub ssh_config_changed: bool,
     pub cert_expires_in_secs: u64,
+    #[serde(default = "ready_status")]
+    pub status: String,
+}
+
+#[cfg(target_os = "macos")]
+fn ready_status() -> String {
+    "ready".to_string()
 }
 
 /// What the app did after the server prepared the sandbox.
@@ -852,7 +859,8 @@ pub struct OpenInRexResult {
     pub key_proxy: bool,
     pub ssh_config_changed: bool,
     /// "session" when Rex opened a new session on the saved host,
-    /// "add_host" when Rex is showing its servers to add the host.
+    /// "add_host" when Rex is showing its servers to add the host,
+    /// "rex_missing" when the sandbox has no Rex and nothing was changed.
     pub opened: String,
     pub copied: bool,
 }

@@ -38,6 +38,14 @@ pub struct OpenInRex {
     /// Whether the Include line was just added to `~/.ssh/config`.
     pub ssh_config_changed: bool,
     pub cert_expires_in_secs: u64,
+    /// `ready`, or `rex_missing` when the sandbox has no `rex` binary and the
+    /// caller didn't ask to install it. Nothing is changed in that case.
+    #[serde(default = "open_in_rex_ready")]
+    pub status: String,
+}
+
+fn open_in_rex_ready() -> String {
+    "ready".to_string()
 }
 
 /// Error returned when a command exits with a non-zero exit code.
@@ -6260,7 +6268,7 @@ impl VmManager {
     /// Mac only, copies the secret proxy's settings (never a real key) into
     /// SSH sessions, signs a fresh client certificate, and writes the
     /// `ak-<name>` alias with a pinned host key.
-    pub async fn open_in_rex(&mut self, name: &str) -> Result<OpenInRex> {
+    pub async fn open_in_rex(&mut self, name: &str, install_rex: bool) -> Result<OpenInRex> {
         use crate::backend::BackendType;
         use crate::rex_open;
 
@@ -6274,10 +6282,30 @@ impl VmManager {
             bail!("Start the sandbox first. Open in Rex needs it running.");
         }
         let backend = state.backend.unwrap_or(self.backend);
+        if !matches!(backend, BackendType::Docker | BackendType::Apple) {
+            bail!(
+                "Open in Rex works with Docker and Apple sandboxes for now, not {}.",
+                backend
+            );
+        }
+
+        // Check for Rex before changing anything in the sandbox.
+        if !self.has_rex(name).await? {
+            if !install_rex {
+                return Ok(OpenInRex {
+                    url: rex_open::rex_url(name),
+                    alias: rex_open::host_alias(name),
+                    key_proxy: false,
+                    ssh_config_changed: false,
+                    cert_expires_in_secs: 0,
+                    status: "rex_missing".to_string(),
+                });
+            }
+            self.install_rex(name).await?;
+        }
 
         let (host, port) = match backend {
             BackendType::Docker => {
-                self.require_rex(name).await?;
                 if !state.ssh_enabled {
                     bail!(
                         "SSH is off for this Docker sandbox, and Docker can't add it to a running \
@@ -6299,8 +6327,6 @@ impl VmManager {
             }
             #[cfg(target_os = "macos")]
             BackendType::Apple => {
-                // Check for Rex before installing anything.
-                self.require_rex(name).await?;
                 self.ensure_apple_sshd(name).await?;
                 let ip = self
                     .get_container_ip(name)
@@ -6388,18 +6414,46 @@ impl VmManager {
             key_proxy: proxied,
             ssh_config_changed,
             cert_expires_in_secs: OPEN_IN_REX_CERT_TTL_SECS,
+            status: "ready".to_string(),
         })
     }
 
-    async fn require_rex(&mut self, name: &str) -> Result<()> {
+    async fn has_rex(&mut self, name: &str) -> Result<bool> {
         let check = self
             .exec_internal(name, &["sh", "-c", crate::rex_open::REX_CHECK_SCRIPT], None)
             .await?;
-        if check.exit_code != 0 {
+        Ok(check.exit_code == 0)
+    }
+
+    /// Install the `rex` binary with Superlogical's install script
+    /// (`--tarball`: binary only, no services), as root inside the sandbox.
+    async fn install_rex(&mut self, name: &str) -> Result<()> {
+        let result = self
+            .exec_internal(
+                name,
+                &["sh", "-c", crate::rex_open::REX_INSTALL_SCRIPT],
+                Some("root"),
+            )
+            .await?;
+        if result.exit_code != 0 || !self.has_rex(name).await? {
+            let detail = result.stderr.trim();
+            let detail = if detail.is_empty() {
+                result.stdout.trim()
+            } else {
+                detail
+            };
+            let tail: String = detail
+                .lines()
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" ");
             bail!(
-                "Rex isn't installed in this sandbox. Rex for Mac needs the `rex` binary inside \
-                 the sandbox at /usr/bin/rex. Use an image with Rex, such as the claude-rex image, \
-                 or install it from https://www.superlogical.com/rex/docs/linux/installation"
+                "Couldn't install Rex in this sandbox. It needs internet access and a glibc \
+                 or Alpine 3.21+ image. {tail}"
             );
         }
         Ok(())

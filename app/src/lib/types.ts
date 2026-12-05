@@ -143,7 +143,7 @@ export interface OpenInRexResult {
   alias: string;
   key_proxy: boolean;
   ssh_config_changed: boolean;
-  opened: "session" | "add_host";
+  opened: "session" | "add_host" | "rex_missing";
   copied: boolean;
 }
 

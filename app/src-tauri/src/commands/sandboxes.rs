@@ -88,6 +88,7 @@ pub async fn local_rex_available(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_in_rex(
     name: String,
+    install_rex: Option<bool>,
     state: State<'_, AppState>,
     server: State<'_, super::server::ServerProcess>,
 ) -> Result<crate::types::OpenInRexResult, String> {
@@ -96,7 +97,20 @@ pub async fn open_in_rex(
         let client = server.managed_ssh_client(&state).ok_or(
             "Open in Rex needs the app-managed local server. Switch to it in the server menu.",
         )?;
-        let prepared = client.open_in_rex(&name).await.map_err(|e| e.to_string())?;
+        let prepared = client
+            .open_in_rex(&name, install_rex.unwrap_or(false))
+            .await
+            .map_err(|e| e.to_string())?;
+        if prepared.status == "rex_missing" {
+            return Ok(crate::types::OpenInRexResult {
+                url: prepared.url,
+                alias: prepared.alias,
+                key_proxy: false,
+                ssh_config_changed: false,
+                opened: "rex_missing".into(),
+                copied: false,
+            });
+        }
         let copied = copy_to_clipboard(&prepared.url);
         let opened = open_rex_for(&prepared.alias)?;
         Ok(crate::types::OpenInRexResult {
@@ -110,7 +124,7 @@ pub async fn open_in_rex(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (name, state, server);
+        let _ = (name, install_rex, state, server);
         Err("Open in Rex is only available on macOS.".into())
     }
 }

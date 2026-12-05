@@ -5504,6 +5504,10 @@ async fn handle_open_in_rex(
             ),
         );
     }
+    let install_rex = req
+        .uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "install_rex=1"));
 
     #[cfg(feature = "enterprise")]
     let identity = extract_identity(&req, &state).await;
@@ -5538,7 +5542,7 @@ async fn handle_open_in_rex(
         return response;
     }
 
-    match manager.open_in_rex(name).await {
+    match manager.open_in_rex(name, install_rex).await {
         Ok(result) => json_response(StatusCode::OK, &ApiResponse::success(result)),
         Err(error) => json_response(
             StatusCode::CONFLICT,

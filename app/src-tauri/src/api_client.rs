@@ -128,6 +128,7 @@ impl ApiClient {
     pub(crate) async fn open_in_rex(
         &self,
         name: &str,
+        install_rex: bool,
     ) -> anyhow::Result<crate::types::OpenInRexServer> {
         if !valid_local_rex_name(name) {
             anyhow::bail!("Invalid sandbox name.");
@@ -135,10 +136,13 @@ impl ApiClient {
         let result: crate::types::OpenInRexServer = self
             .request_with_timeout(
                 reqwest::Method::POST,
-                &format!("/sandboxes/{name}/open-in-rex"),
+                &format!(
+                    "/sandboxes/{name}/open-in-rex{}",
+                    if install_rex { "?install_rex=1" } else { "" }
+                ),
                 None::<&()>,
-                // Installing OpenSSH in an Apple container can take a while.
-                Some(Duration::from_secs(180)),
+                // Installing Rex and OpenSSH in a container can take a while.
+                Some(Duration::from_secs(300)),
             )
             .await?;
         let expected_alias = format!("ak-{name}");
