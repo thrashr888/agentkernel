@@ -42,7 +42,7 @@ import type {
   TakeSnapshotOptions,
 } from "./types.js";
 
-const SDK_VERSION = "0.21.4";
+const SDK_VERSION = "0.21.5";
 
 /**
  * Client for the agentkernel HTTP API.
