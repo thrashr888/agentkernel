@@ -314,7 +314,7 @@ pub async fn start_proxy(
     placeholder_map: PlaceholderMap,
 ) -> Result<ProxyHandle> {
     // Ensure rustls crypto provider is installed (needed for TLS MITM)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_crypto_provider();
 
     // Generate CA for MITM
     let (ca_cert_pem, ca_signer) = generate_proxy_ca()?;
@@ -1503,7 +1503,7 @@ mod tests {
 
     #[test]
     fn test_generate_proxy_ca() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_crypto_provider();
         let (cert_pem, signer) = generate_proxy_ca().unwrap();
         assert!(cert_pem.contains("BEGIN CERTIFICATE"));
         // Verify we can sign a host cert with the CA

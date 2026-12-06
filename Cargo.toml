@@ -73,7 +73,8 @@ ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecd
 # Preserve wiping of SSH signing-key temporaries independently of JWT features.
 ssh-ed25519-dalek = { package = "ed25519-dalek", version = "2", default-features = false, features = ["zeroize"] }
 rand = "0.10"
-ring = "0.17"
+# Same AWS-LC crypto that rustls uses for TLS (AES-GCM secrets, Ed25519 receipts).
+aws-lc-rs = "1"
 hex = "0.4"
 
 # OpenTelemetry trace export
@@ -81,14 +82,15 @@ opentelemetry = "0.32"
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.32", features = ["http-proto", "reqwest-client"] }
 
-# TLS support for HTTP API
-rustls = { version = "0.23", features = ["ring"] }
+# TLS support for HTTP API. Default features use the aws-lc-rs provider and prefer
+# the hybrid post-quantum X25519MLKEM768 key exchange.
+rustls = "0.23"
 rustls-pemfile = "2"
 tokio-rustls = "0.26"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 # Kubernetes backend (optional, behind "kubernetes" feature flag)
-kube = { version = "4.2", features = ["client", "runtime", "ws", "derive"], optional = true }
+kube = { version = "4.2", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "runtime", "ws", "derive"], optional = true }
 k8s-openapi = { version = "0.28", features = ["latest"], optional = true }
 schemars = { version = "1.2", optional = true }
 thiserror = "2"
