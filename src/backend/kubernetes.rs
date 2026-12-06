@@ -347,7 +347,7 @@ impl KubernetesSandbox {
         // Multiple optional dependencies enable different rustls providers. Select the
         // provider AgentKernel uses before kube builds its HTTPS client so binaries
         // with those feature combinations cannot panic during client construction.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_crypto_provider();
 
         // Explicit cluster selection must not silently target the hosting cluster.
         if config.kubeconfig.is_none()
@@ -1428,7 +1428,7 @@ mod tests {
                 socket.close(None).await.unwrap();
             }
         });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_crypto_provider();
         let client = Client::try_from(KubeConfig::new(format!("http://{address}").parse()?))?;
         let mut sandbox = KubernetesSandbox::new("exec-test", &OrchestratorConfig::default());
         sandbox.client = Some(client);
@@ -1766,7 +1766,7 @@ mod tests {
                 });
             }
         });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_crypto_provider();
         let client = Client::try_from(KubeConfig::new(
             format!("http://{address}").parse().unwrap(),
         ))

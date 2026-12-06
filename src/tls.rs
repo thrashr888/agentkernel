@@ -25,8 +25,7 @@ pub struct TlsConfig {
 impl TlsConfig {
     /// Load certificates from files or generate self-signed, then build a TlsAcceptor.
     pub fn load_or_generate(&self) -> Result<TlsAcceptor> {
-        // Ensure a CryptoProvider is installed (idempotent, ignores error if already set)
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let (certs, key) =
             if let (Some(cert_path), Some(key_path)) = (&self.cert_path, &self.key_path) {
@@ -55,6 +54,15 @@ impl TlsConfig {
 
         Ok(TlsAcceptor::from(Arc::new(server_config)))
     }
+}
+
+/// Install AgentKernel's process-wide rustls crypto provider.
+///
+/// aws-lc-rs offers the hybrid post-quantum `X25519MLKEM768` key exchange first,
+/// with classical X25519 and the NIST curves as fallbacks for older peers.
+/// Idempotent: a provider that is already installed is kept.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Generate a self-signed certificate for development use.
@@ -131,6 +139,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_crypto_provider_is_aws_lc_with_post_quantum_first() {
+        install_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("provider installed");
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // Classical groups stay available for peers without ML-KEM support.
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519)
+        );
+    }
+
+    #[test]
+    fn test_handshake_negotiates_hybrid_post_quantum_key_exchange() {
+        install_crypto_provider();
+        let (cert_pem, key_pem) = generate_self_signed_cert("agentkernel").unwrap();
+        let certs = load_certs_from_pem(cert_pem.as_bytes()).unwrap();
+        let key = load_key_from_pem(key_pem.as_bytes()).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certs[0].clone()).unwrap();
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut client = rustls::ClientConnection::new(client_config, server_name).unwrap();
+        let mut server = rustls::ServerConnection::new(server_config).unwrap();
+
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut buf = Vec::new();
+            client.write_tls(&mut buf).unwrap();
+            server.read_tls(&mut buf.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+
+            let mut buf = Vec::new();
+            server.write_tls(&mut buf).unwrap();
+            client.read_tls(&mut buf.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+
+        for negotiated in [
+            client.negotiated_key_exchange_group(),
+            server.negotiated_key_exchange_group(),
+        ] {
+            assert_eq!(
+                negotiated.map(|group| group.name()),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+        }
+        assert_eq!(
+            client.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+    }
+
+    #[test]
     fn test_tls_config_defaults() {
         let config = TlsConfig::default();
         assert!(config.cert_path.is_none());
@@ -183,11 +260,6 @@ mod tests {
     fn test_load_key_from_file_nonexistent() {
         let result = load_key_from_file(Path::new("/nonexistent/key.pem"));
         assert!(result.is_err());
-    }
-
-    /// Install the ring CryptoProvider for tests that build TLS configs.
-    fn install_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
     #[test]
