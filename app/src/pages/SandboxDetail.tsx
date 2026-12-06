@@ -249,37 +249,24 @@ export function SandboxDetail() {
     },
   });
 
-  const [rexMissing, setRexMissing] = useState(false);
+  // One click: the server installs the Rex server binary inside the sandbox
+  // only when it isn't there yet. Rex for Mac on this computer is separate.
   const openInRexMutation = useMutation({
-    mutationFn: async ({ start, installRex }: { start: boolean; installRex: boolean }) => {
+    mutationFn: async ({ start }: { start: boolean }) => {
       if (start) {
         await api.startSandbox(name ?? "");
         void queryClient.invalidateQueries({ queryKey: ["sandbox", name] });
         void queryClient.invalidateQueries({ queryKey: ["sandboxes"] });
       }
-      return api.openInRex(name ?? "", installRex);
+      return api.openInRex(name ?? "", true);
     },
-    onMutate: ({ start, installRex }) => {
+    onMutate: ({ start }) => {
       const message = start
         ? "Starting the sandbox for Rex…"
-        : installRex
-          ? "Installing Rex in the sandbox. This can take a minute…"
-          : "Setting up Rex…";
+        : "Setting up Rex. The first time, this adds Rex's server inside the sandbox and can take a minute…";
       return { toastId: toast(message) };
     },
     onSuccess: (result, _vars, context) => {
-      if (result.opened === "rex_missing") {
-        setRexMissing(true);
-        if (context?.toastId) {
-          toast.update(
-            context.toastId,
-            "This sandbox doesn't have Rex yet. Choose Install Rex and open to add it.",
-            "default",
-          );
-        }
-        return;
-      }
-      setRexMissing(false);
       const proxyNote = result.key_proxy
         ? ""
         : " This sandbox has no key proxy, so Claude inside it has no API key.";
@@ -768,18 +755,16 @@ export function SandboxDetail() {
           type="button"
           className="inline-flex items-center gap-1 text-xs text-blue-500 hover:underline disabled:opacity-50"
           onClick={() =>
-            openInRexMutation.mutate({ start: !isRunning, installRex: rexMissing })
+            openInRexMutation.mutate({ start: !isRunning })
           }
           disabled={openInRexMutation.isPending}
           title="Add this sandbox to Rex for Mac as a remote host"
         >
           {openInRexMutation.isPending
             ? "Opening in Rex…"
-            : rexMissing
-              ? "Install Rex and open"
-              : isRunning
-                ? "Open in Rex"
-                : "Start and open in Rex"}
+            : isRunning
+              ? "Open in Rex"
+              : "Start and open in Rex"}
           <ExternalLink className="h-3 w-3" />
         </button>
       </div>
