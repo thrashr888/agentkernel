@@ -51,6 +51,7 @@ version = "0.21.4"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "cedar-policy",
@@ -79,7 +80,6 @@ dependencies = [
  "rcgen",
  "redis",
  "reqwest",
- "ring",
  "rpassword",
  "rusqlite",
  "rustls",
@@ -4151,8 +4151,8 @@ version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "091e7a8e7d86e6feb87a27ce8e2cba29d49eff9507afeebefab7eeb2ca667fb4"
 dependencies = [
+ "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -4460,7 +4460,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -5077,9 +5076,9 @@ dependencies = [
 
 [[package]]
 name = "ssh-derive"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2d64f0f0fe59922b07ef54d42de9e99321934efdd4655f7bb21944f58eabb60"
+checksum = "0bbc661142a1aa08348e3a44998431cf38fcd253e31209152b8a15d56583cae0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5088,9 +5087,9 @@ dependencies = [
 
 [[package]]
 name = "ssh-encoding"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd2f11de92cbd35b79a3fd5c8aa71d304e643c1613f8a1fef15978da748bd249"
+checksum = "19ad4cd75a291e8d11849c57006442be90b7c871e2c0e7ea69ccadd5c44adc3b"
 dependencies = [
  "base64ct",
  "ctutils",
@@ -6697,12 +6696,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror",
  "time",
