@@ -222,8 +222,8 @@ impl SecretVault {
     }
 
     fn encrypt_value(&self, value: &str) -> Result<String> {
+        use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
         use base64::Engine;
-        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 
         let key_bytes = self.load_or_create_file_key()?;
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
@@ -255,8 +255,8 @@ impl SecretVault {
     }
 
     fn decrypt_value(&self, encoded: &str) -> Result<String> {
+        use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
         use base64::Engine;
-        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 
         let prefix = format!("{}:", ENCRYPTED_SECRET_VERSION);
         let Some(rest) = encoded.strip_prefix(&prefix) else {
