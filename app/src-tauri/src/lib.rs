@@ -451,6 +451,7 @@ pub fn run() {
             commands::sandboxes::extend_ttl,
             commands::sandboxes::get_sandbox_logs,
             commands::sandboxes::open_terminal,
+            commands::sandboxes::open_in_rex,
             commands::sandboxes::quickstart_agent,
             commands::sandboxes::export_sandbox,
             commands::sandboxes::resize_sandbox,

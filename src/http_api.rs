@@ -2507,6 +2507,11 @@ async fn handle_request(
             handle_get_sandbox_ssh_url(req, name, state).await
         }
 
+        // Set the sandbox up as a Rex for Mac remote host (same-owner local only).
+        (Method::POST, ["sandboxes", name, "open-in-rex"]) => {
+            handle_open_in_rex(req, name, state).await
+        }
+
         // Execute in a sandbox
         (Method::POST, ["sandboxes", name, "exec"]) => handle_exec_sandbox(req, name, state).await,
 
@@ -5472,6 +5477,76 @@ async fn handle_get_sandbox_ssh_url(
             &ApiResponse::<()>::error(
                 "No managed SSH URL is available. Use a running local Docker sandbox created with --ssh.",
             ),
+        ),
+    }
+}
+
+/// Prepare a running sandbox as a Rex for Mac remote host.
+///
+/// This writes SSH keys and an alias into the server user's home, so it is
+/// only served on the same-owner Unix control socket the desktop app uses.
+async fn handle_open_in_rex(
+    req: Request<Incoming>,
+    name: &str,
+    state: Arc<AppState>,
+) -> Response<BoxBody> {
+    if let Err(error) = validation::validate_sandbox_name(name) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &ApiResponse::<()>::error(error.to_string()),
+        );
+    }
+    if !permits_managed_local_ssh(&req) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &ApiResponse::<()>::error(
+                "Open in Rex is only available from the AgentKernel app on this Mac.",
+            ),
+        );
+    }
+    let install_rex = req
+        .uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "install_rex=1"));
+
+    #[cfg(feature = "enterprise")]
+    let identity = extract_identity(&req, &state).await;
+
+    let mut manager = match state.get_manager().await {
+        Ok(manager) => manager,
+        Err(_) => {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ApiResponse::<()>::error("Sandbox manager is unavailable"),
+            );
+        }
+    };
+    if let Err(response) = refresh_sandbox_state(&mut manager, name) {
+        return response;
+    }
+    let Some(sandbox) = manager.get_state(name) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &ApiResponse::<()>::error("Sandbox not found"),
+        );
+    };
+    #[cfg(feature = "enterprise")]
+    if let Err(response) = require_sandbox_access(&state, &identity, sandbox) {
+        return response;
+    }
+    let _ = sandbox;
+
+    #[cfg(feature = "enterprise")]
+    if let Err(response) = enforce_policy(&state, &identity, crate::policy::Action::SSH, name).await
+    {
+        return response;
+    }
+
+    match manager.open_in_rex(name, install_rex).await {
+        Ok(result) => json_response(StatusCode::OK, &ApiResponse::success(result)),
+        Err(error) => json_response(
+            StatusCode::CONFLICT,
+            &ApiResponse::<()>::error(format!("{error:#}")),
         ),
     }
 }
@@ -13621,6 +13696,48 @@ mod tests {
     async fn ssh_url_route_denies_access_to_another_owners_sandbox() {
         let (status, body) = probe_ssh_url_route("someone-else").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.get("data").is_none_or(serde_json::Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn open_in_rex_route_refuses_tcp_callers() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut manager = VmManager::for_tests(temp.path()).unwrap();
+        let mut sandbox = start_test_sandbox("rex-tcp", "rex-tcp-uuid");
+        sandbox.owner_user_id = Some("anonymous".to_string());
+        sandbox.owner_org_id = Some("default".to_string());
+        manager.insert_state_for_tests(sandbox);
+        let state = AppState::with_api_keys(vec![]);
+        assert!(
+            state
+                .vm_manager
+                .set(Arc::new(tokio::sync::RwLock::new(manager)))
+                .is_ok()
+        );
+        let state = Arc::new(state);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(move |request| handle_request(request, state.clone())),
+                )
+                .await
+                .unwrap();
+        });
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/sandboxes/rex-tcp/open-in-rex"))
+            .header("connection", "close")
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        task.await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.get("data").is_none_or(serde_json::Value::is_null));
     }
 

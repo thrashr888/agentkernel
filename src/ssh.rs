@@ -322,7 +322,7 @@ AcceptEnv LANG LC_*
 ///
 /// Returns `(private_key_openssh, public_key_openssh)`.
 pub fn generate_ca_keypair() -> Result<(String, String)> {
-    let mut rng = ssh_key::rand_core::OsRng;
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
     let private_key = PrivateKey::random(&mut rng, Algorithm::Ed25519)
         .map_err(anyhow::Error::msg)
         .context("Failed to generate CA ed25519 keypair")?;
@@ -345,7 +345,7 @@ pub fn generate_ca_keypair() -> Result<(String, String)> {
 ///
 /// Returns `(private_key_openssh, public_key_openssh)`.
 fn generate_host_keypair() -> Result<(String, String)> {
-    let mut rng = ssh_key::rand_core::OsRng;
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
     let private_key = PrivateKey::random(&mut rng, Algorithm::Ed25519)
         .map_err(anyhow::Error::msg)
         .context("Failed to generate host ed25519 keypair")?;
@@ -547,7 +547,7 @@ pub fn sign_client_key_local(
         .map_err(anyhow::Error::msg)
         .context("Failed to parse client public key")?;
 
-    let mut rng = ssh_key::rand_core::OsRng;
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
 
     let valid_after = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -610,7 +610,7 @@ pub fn sign_client_key_local(
 ///
 /// Returns `(private_key_openssh, public_key_openssh)`.
 pub fn generate_client_keypair() -> Result<(String, String)> {
-    let mut rng = ssh_key::rand_core::OsRng;
+    let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
     let private_key = PrivateKey::random(&mut rng, Algorithm::Ed25519)
         .map_err(anyhow::Error::msg)
         .context("Failed to generate client ed25519 keypair")?;
@@ -918,7 +918,7 @@ mod tests {
     fn test_ssh_signing_keys_keep_zeroize_on_drop() {
         // This dalek version implements Drop only when its zeroize feature is
         // enabled. Do not rely on the unrelated JWT provider to enable it.
-        assert!(std::mem::needs_drop::<ssh_ed25519_dalek::SigningKey>());
+        assert!(std::mem::needs_drop::<ed25519_dalek::SigningKey>());
     }
 
     #[test]
@@ -984,7 +984,7 @@ mod tests {
         let (ca_priv, ca_pub) = generate_ca_keypair().unwrap();
 
         // Generate a client keypair
-        let mut rng = ssh_key::rand_core::OsRng;
+        let mut rng = ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng);
         let client_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
         let client_pub = client_key.public_key().to_openssh().unwrap();
 
