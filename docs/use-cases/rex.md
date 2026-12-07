@@ -14,13 +14,13 @@ What it does:
 
 - On a stopped sandbox the button reads **Start and open in Rex** and starts
   it first.
-- Checks that the sandbox has Rex at `/usr/bin/rex` or `/usr/local/bin/rex`.
-  If it doesn't, nothing changes and the button becomes **Install Rex and
-  open**. That runs Superlogical's
+- Rex for Mac talks to a small Rex server inside the sandbox. If the sandbox
+  doesn't have it yet at `/usr/bin/rex` or `/usr/local/bin/rex`, the first
+  click installs it with Superlogical's
   [install script](https://www.superlogical.com/rex/docs/linux/installation)
-  with `--tarball` (the binary only, stable channel) as root in the sandbox,
+  and `--tarball` (the binary only, stable channel), as root in the sandbox,
   installing `curl` first on Alpine. The sandbox needs internet access and a
-  glibc image or Alpine 3.21 or later.
+  glibc image or Alpine 3.21 or later. Later clicks skip this step.
 - Apple sandboxes: starts OpenSSH inside the container (installing it if
   needed) and connects to the container's own `192.168.x` address. Nothing
   is published on the Mac's network interfaces.
