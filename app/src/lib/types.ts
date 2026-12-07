@@ -143,8 +143,12 @@ export interface OpenInRexResult {
   alias: string;
   key_proxy: boolean;
   ssh_config_changed: boolean;
-  opened: "session" | "add_host" | "rex_missing";
+  opened: "session" | "add_host" | "rex_missing" | "restart_needed";
   copied: boolean;
+  /** The vault has a Claude key this sandbox could use through the proxy. */
+  claude_key_available: boolean;
+  /** Claude Code in Rex sessions starts signed in through the proxy. */
+  claude_ready: boolean;
 }
 
 export interface LocalRexSandbox {

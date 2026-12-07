@@ -251,29 +251,50 @@ export function SandboxDetail() {
 
   // One click: the server installs the Rex server binary inside the sandbox
   // only when it isn't there yet. Rex for Mac on this computer is separate.
+  // "Add Claude key" binds the vault's ANTHROPIC_API_KEY through the secret
+  // proxy, which only starts with the sandbox, so that path restarts it.
+  const [claudeKeyAvailable, setClaudeKeyAvailable] = useState(false);
+  const restartSandbox = async () => {
+    await api.stopSandbox(name ?? "");
+    await api.startSandbox(name ?? "");
+    void queryClient.invalidateQueries({ queryKey: ["sandbox", name] });
+    void queryClient.invalidateQueries({ queryKey: ["sandboxes"] });
+  };
   const openInRexMutation = useMutation({
-    mutationFn: async ({ start }: { start: boolean }) => {
+    mutationFn: async ({ start, addClaudeKey }: { start: boolean; addClaudeKey: boolean }) => {
       if (start) {
         await api.startSandbox(name ?? "");
         void queryClient.invalidateQueries({ queryKey: ["sandbox", name] });
         void queryClient.invalidateQueries({ queryKey: ["sandboxes"] });
       }
-      return api.openInRex(name ?? "", true);
+      let result = await api.openInRex(name ?? "", true, addClaudeKey);
+      if (result.opened === "restart_needed") {
+        await restartSandbox();
+        result = await api.openInRex(name ?? "", true, false);
+      }
+      return result;
     },
-    onMutate: ({ start }) => {
-      const message = start
-        ? "Starting the sandbox for Rex…"
-        : "Setting up Rex. The first time, this adds Rex's server inside the sandbox and can take a minute…";
+    onMutate: ({ start, addClaudeKey }) => {
+      const message = addClaudeKey
+        ? "Adding the Claude key and restarting the sandbox…"
+        : start
+          ? "Starting the sandbox for Rex…"
+          : "Setting up Rex. The first time, this adds Rex's server inside the sandbox and can take a minute…";
       return { toastId: toast(message) };
     },
     onSuccess: (result, _vars, context) => {
-      const proxyNote = result.key_proxy
-        ? ""
-        : " This sandbox has no key proxy, so Claude inside it has no API key.";
+      setClaudeKeyAvailable(result.claude_key_available);
+      const keyNote = result.claude_ready
+        ? " Claude Code starts signed in through the key proxy."
+        : result.key_proxy
+          ? ""
+          : result.claude_key_available
+            ? " This sandbox has no Claude key. Choose Add Claude key to use the one in your vault."
+            : " This sandbox has no key proxy, so Claude inside it has no API key.";
       const message =
         result.opened === "session"
-          ? `Opened a Rex session on ${result.alias}.${proxyNote}`
-          : `In Rex, choose Add Remote Host and paste ${result.url}${result.copied ? " (copied)" : ""}.${proxyNote}`;
+          ? `Opened a Rex session on ${result.alias}.${keyNote}`
+          : `In Rex, choose Add Remote Host and paste ${result.url}${result.copied ? " (copied)" : ""}.${keyNote}`;
       if (context?.toastId) toast.update(context.toastId, message, "success");
     },
     onError: (err: unknown, _vars, context) => {
@@ -755,7 +776,7 @@ export function SandboxDetail() {
           type="button"
           className="inline-flex items-center gap-1 text-xs text-blue-500 hover:underline disabled:opacity-50"
           onClick={() =>
-            openInRexMutation.mutate({ start: !isRunning })
+            openInRexMutation.mutate({ start: !isRunning, addClaudeKey: false })
           }
           disabled={openInRexMutation.isPending}
           title="Add this sandbox to Rex for Mac as a remote host"
@@ -767,6 +788,17 @@ export function SandboxDetail() {
               : "Start and open in Rex"}
           <ExternalLink className="h-3 w-3" />
         </button>
+        {claudeKeyAvailable && (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 text-xs text-blue-500 hover:underline disabled:opacity-50"
+            onClick={() => openInRexMutation.mutate({ start: false, addClaudeKey: true })}
+            disabled={openInRexMutation.isPending}
+            title="Use the ANTHROPIC_API_KEY in your AgentKernel vault through the key proxy. The key never enters the sandbox. Restarts the sandbox, like Stop then Start."
+          >
+            Add Claude key and restart
+          </button>
+        )}
       </div>
 
       <Tabs defaultValue="inspect">

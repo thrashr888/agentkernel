@@ -89,6 +89,7 @@ pub async fn local_rex_available(
 pub async fn open_in_rex(
     name: String,
     install_rex: Option<bool>,
+    add_claude_key: Option<bool>,
     state: State<'_, AppState>,
     server: State<'_, super::server::ServerProcess>,
 ) -> Result<crate::types::OpenInRexResult, String> {
@@ -98,17 +99,23 @@ pub async fn open_in_rex(
             "Open in Rex needs the app-managed local server. Switch to it in the server menu.",
         )?;
         let prepared = client
-            .open_in_rex(&name, install_rex.unwrap_or(false))
+            .open_in_rex(
+                &name,
+                install_rex.unwrap_or(false),
+                add_claude_key.unwrap_or(false),
+            )
             .await
             .map_err(|e| e.to_string())?;
-        if prepared.status == "rex_missing" {
+        if prepared.status == "rex_missing" || prepared.status == "restart_needed" {
             return Ok(crate::types::OpenInRexResult {
                 url: prepared.url,
                 alias: prepared.alias,
                 key_proxy: false,
                 ssh_config_changed: false,
-                opened: "rex_missing".into(),
+                opened: prepared.status,
                 copied: false,
+                claude_key_available: false,
+                claude_ready: false,
             });
         }
         let copied = copy_to_clipboard(&prepared.url);
@@ -120,11 +127,13 @@ pub async fn open_in_rex(
             ssh_config_changed: prepared.ssh_config_changed,
             opened,
             copied,
+            claude_key_available: prepared.claude_key_available,
+            claude_ready: prepared.claude_ready,
         })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (name, install_rex, state, server);
+        let _ = (name, install_rex, add_claude_key, state, server);
         Err("Open in Rex is only available on macOS.".into())
     }
 }
