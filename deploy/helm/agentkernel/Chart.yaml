@@ -2,8 +2,8 @@ apiVersion: v2
 name: agentkernel
 description: Agent sandbox orchestration for AI coding agents
 type: application
-version: 0.21.7
-appVersion: "0.21.7"
+version: 0.21.8
+appVersion: "0.21.8"
 maintainers:
   - name: Paul Thrasher
     email: thrashr888@gmail.com

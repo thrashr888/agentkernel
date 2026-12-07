@@ -129,7 +129,7 @@ impl ApiClient {
         &self,
         name: &str,
         install_rex: bool,
-        add_claude_key: bool,
+        add_agent_keys: &[String],
     ) -> anyhow::Result<crate::types::OpenInRexServer> {
         if !valid_local_rex_name(name) {
             anyhow::bail!("Invalid sandbox name.");
@@ -137,7 +137,7 @@ impl ApiClient {
         let result: crate::types::OpenInRexServer = self
             .request_with_timeout(
                 reqwest::Method::POST,
-                &open_in_rex_path(name, install_rex, add_claude_key),
+                &open_in_rex_path(name, install_rex, add_agent_keys),
                 None::<&()>,
                 // Installing Rex and OpenSSH in a container can take a while.
                 Some(Duration::from_secs(300)),
@@ -1282,13 +1282,18 @@ mod private_rex_tests {
 }
 
 #[cfg(target_os = "macos")]
-fn open_in_rex_path(name: &str, install_rex: bool, add_claude_key: bool) -> String {
+fn open_in_rex_path(name: &str, install_rex: bool, add_agent_keys: &[String]) -> String {
     let mut flags = Vec::new();
     if install_rex {
-        flags.push("install_rex=1");
+        flags.push("install_rex=1".to_string());
     }
-    if add_claude_key {
-        flags.push("add_claude_key=1");
+    let ids: Vec<&str> = add_agent_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    if !ids.is_empty() {
+        flags.push(format!("add_agent_keys={}", ids.join(",")));
     }
     if flags.is_empty() {
         format!("/sandboxes/{name}/open-in-rex")

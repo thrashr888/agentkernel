@@ -100,27 +100,129 @@ pub fn has_proxy(env: &[(String, String)]) -> bool {
         .any(|(name, _)| name == "HTTPS_PROXY" || name == "https_proxy")
 }
 
-/// Vault key and binding Open in Rex adds when a sandbox has no Claude key.
-/// The proxy sends the real key as `x-api-key` to api.anthropic.com; the
-/// guest only ever sees the placeholder.
-pub const CLAUDE_KEY_NAME: &str = "ANTHROPIC_API_KEY";
-pub const CLAUDE_KEY_HOST: &str = "api.anthropic.com";
-pub const CLAUDE_KEY_BINDING: &str = "ANTHROPIC_API_KEY:api.anthropic.com:x-api-key";
-
-/// Whether any of the sandbox's secret bindings targets api.anthropic.com.
-pub fn binds_claude_key(bindings: &[String]) -> bool {
-    bindings.iter().any(|raw| {
-        crate::proxy::SecretBinding::parse_cli(raw)
-            .map(|(b, _)| b.target_host.eq_ignore_ascii_case(CLAUDE_KEY_HOST))
-            .unwrap_or(false)
-    })
+/// A provider key that agent CLIs in a sandbox use, routed through the secret
+/// proxy. The vault key name is also the env var the guest sees, holding only
+/// the placeholder; the proxy adds the real key on requests to `hosts`.
+/// Agents share providers (Pi, OpenCode and Hermes read several), so keys
+/// are per provider. Keep this in step with docs/agents/index.md.
+pub struct ProviderKey {
+    /// Short id used by the API, such as "anthropic".
+    pub id: &'static str,
+    /// Display name, such as "Anthropic".
+    pub provider: &'static str,
+    /// Agents on docs/agents that use this key.
+    pub agents: &'static [&'static str],
+    /// Vault keys to use, in order of preference. Each is also an env var
+    /// name the agents read.
+    pub vault_keys: &'static [&'static str],
+    /// Hosts the proxy adds the key to.
+    pub hosts: &'static [&'static str],
+    /// Header for the key; `None` means `Authorization: Bearer <key>`.
+    pub header: Option<&'static str>,
 }
 
-/// Whether Claude Code in the guest gets its key through the proxy.
-pub fn has_claude_placeholder(env: &[(String, String)]) -> bool {
-    env.iter()
-        .any(|(name, value)| name == CLAUDE_KEY_NAME && value == PROXY_PLACEHOLDER)
+pub const PROVIDER_KEYS: &[ProviderKey] = &[
+    ProviderKey {
+        id: "anthropic",
+        provider: "Anthropic",
+        agents: &["Claude Code", "Amp", "Pi", "OpenCode", "Hermes Agent"],
+        vault_keys: &["ANTHROPIC_API_KEY"],
+        hosts: &["api.anthropic.com"],
+        header: Some("x-api-key"),
+    },
+    ProviderKey {
+        id: "openai",
+        provider: "OpenAI",
+        agents: &["Codex", "Pi", "OpenCode", "Hermes Agent", "Symphony"],
+        vault_keys: &["OPENAI_API_KEY"],
+        hosts: &["api.openai.com"],
+        header: None,
+    },
+    ProviderKey {
+        id: "gemini",
+        provider: "Google Gemini",
+        agents: &["Gemini CLI", "Antigravity CLI", "Pi", "OpenCode"],
+        vault_keys: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        hosts: &["generativelanguage.googleapis.com"],
+        header: Some("x-goog-api-key"),
+    },
+    // Copilot CLI reads COPILOT_GITHUB_TOKEN, GH_TOKEN, then GITHUB_TOKEN,
+    // checks the token at api.github.com, then calls the Copilot API.
+    ProviderKey {
+        id: "github",
+        provider: "GitHub Copilot",
+        agents: &["Copilot CLI"],
+        vault_keys: &["COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN"],
+        hosts: &[
+            "api.github.com",
+            "api.githubcopilot.com",
+            "api.individual.githubcopilot.com",
+            "api.business.githubcopilot.com",
+            "api.enterprise.githubcopilot.com",
+        ],
+        header: None,
+    },
+    ProviderKey {
+        id: "openrouter",
+        provider: "OpenRouter",
+        agents: &["Hermes Agent", "OpenCode"],
+        vault_keys: &["OPENROUTER_API_KEY"],
+        hosts: &["openrouter.ai"],
+        header: None,
+    },
+];
+
+impl ProviderKey {
+    /// Secret bindings (CLI form) for this key under `vault_key`.
+    pub fn bindings(&self, vault_key: &str) -> Vec<String> {
+        self.hosts
+            .iter()
+            .map(|host| match self.header {
+                Some(header) => format!("{vault_key}:{host}:{header}"),
+                None => format!("{vault_key}:{host}"),
+            })
+            .collect()
+    }
+
+    /// Whether any binding already sends a key to one of these hosts.
+    pub fn is_bound(&self, bindings: &[String]) -> bool {
+        bindings.iter().any(|raw| {
+            crate::proxy::SecretBinding::parse_cli(raw)
+                .map(|(b, _)| {
+                    self.hosts
+                        .iter()
+                        .any(|h| b.target_host.eq_ignore_ascii_case(h))
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// Whether the guest env holds this key as the proxy placeholder.
+    pub fn is_live(&self, env: &[(String, String)]) -> bool {
+        env.iter().any(|(name, value)| {
+            self.vault_keys.contains(&name.as_str()) && value == PROXY_PLACEHOLDER
+        })
+    }
 }
+
+/// Parses `add_agent_keys`: `all`, `1`, or a comma list of provider ids.
+pub fn requested_providers(value: &str) -> Vec<&'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Vec::new();
+    }
+    if value == "1" || value.eq_ignore_ascii_case("all") {
+        return PROVIDER_KEYS.iter().map(|p| p.id).collect();
+    }
+    PROVIDER_KEYS
+        .iter()
+        .map(|p| p.id)
+        .filter(|id| value.split(',').any(|v| v.trim().eq_ignore_ascii_case(id)))
+        .collect()
+}
+
+pub const ANTHROPIC: &str = "anthropic";
+pub const OPENAI: &str = "openai";
 
 /// Shell run inside the guest (as root) so Claude Code starts signed in with
 /// the proxy's placeholder key instead of showing the login picker: it marks
@@ -156,6 +258,23 @@ else
 fi
 chown "$u" "$f" 2>/dev/null || true
 chmod 600 "$f"
+"##;
+
+/// Shell run inside the guest (as root) so Codex starts signed in with the
+/// proxy's placeholder key: writes `~/.codex/auth.json` in API-key mode, the
+/// same file `codex login --with-api-key` writes. An existing auth.json (for
+/// example a ChatGPT sign-in) is left alone. `$1` is the SSH user and `$2`
+/// the placeholder.
+pub const CODEX_ONBOARD_SCRIPT: &str = r##"set -e
+u="$1"; key="$2"
+home=$(awk -F: -v u="$u" '$1 == u { print $6 }' /etc/passwd)
+[ -n "$home" ] && [ -d "$home" ] || exit 3
+d="$home/.codex"; f="$d/auth.json"
+[ -s "$f" ] && exit 0
+mkdir -p "$d"
+printf '{\n  "auth_mode": "apikey",\n  "OPENAI_API_KEY": "%s"\n}\n' "$key" > "$f"
+chown "$u" "$d" "$f" 2>/dev/null || true
+chmod 700 "$d"; chmod 600 "$f"
 "##;
 
 /// Shell run inside the guest (as root) that replaces the managed block in
@@ -398,31 +517,77 @@ pub fn write_host_files(paths: &RexPaths, files: &HostFiles<'_>) -> Result<bool>
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn claude_key_binding_detection() {
-        assert!(binds_claude_key(&[CLAUDE_KEY_BINDING.to_string()]));
-        assert!(binds_claude_key(&["MY_KEY:API.anthropic.com".to_string()]));
-        assert!(!binds_claude_key(&[
-            "OPENAI_API_KEY:api.openai.com".to_string()
-        ]));
-        assert!(!binds_claude_key(&[]));
-        let (b, inline) = crate::proxy::SecretBinding::parse_cli(CLAUDE_KEY_BINDING).unwrap();
-        assert!(inline.is_none());
-        assert_eq!(b.secret_key, CLAUDE_KEY_NAME);
-        assert_eq!(b.header_name, "x-api-key");
-        assert_eq!(b.header_prefix, "");
+    fn provider(id: &str) -> &'static ProviderKey {
+        PROVIDER_KEYS.iter().find(|k| k.id == id).unwrap()
     }
 
     #[test]
-    fn claude_placeholder_detection() {
-        let env = vec![(CLAUDE_KEY_NAME.to_string(), PROXY_PLACEHOLDER.to_string())];
-        assert!(has_claude_placeholder(&env));
-        let real = vec![(CLAUDE_KEY_NAME.to_string(), "sk-ant-real".to_string())];
-        assert!(!has_claude_placeholder(&real));
+    fn provider_key_bindings_and_detection() {
+        let anthropic = provider(ANTHROPIC);
+        let b = anthropic.bindings("ANTHROPIC_API_KEY");
+        assert_eq!(b, vec!["ANTHROPIC_API_KEY:api.anthropic.com:x-api-key"]);
+        let (parsed, inline) = crate::proxy::SecretBinding::parse_cli(&b[0]).unwrap();
+        assert!(inline.is_none());
+        assert_eq!(parsed.header_name, "x-api-key");
+        assert_eq!(parsed.header_prefix, "");
+        assert!(anthropic.is_bound(&b));
+        assert!(anthropic.is_bound(&["MY_KEY:API.anthropic.com".to_string()]));
+        assert!(!anthropic.is_bound(&["OPENAI_API_KEY:api.openai.com".to_string()]));
+
+        let b = provider(OPENAI).bindings("OPENAI_API_KEY");
+        assert_eq!(b, vec!["OPENAI_API_KEY:api.openai.com"]);
+        let (parsed, _) = crate::proxy::SecretBinding::parse_cli(&b[0]).unwrap();
+        assert_eq!(parsed.header_name, "Authorization");
+        assert_eq!(parsed.header_prefix, "Bearer ");
+
+        let b = provider("gemini").bindings("GEMINI_API_KEY");
+        let (parsed, _) = crate::proxy::SecretBinding::parse_cli(&b[0]).unwrap();
+        assert_eq!(parsed.header_name, "x-goog-api-key");
+
+        let github = provider("github");
+        let b = github.bindings("GITHUB_TOKEN");
+        assert_eq!(b.len(), github.hosts.len());
+        assert!(b.contains(&"GITHUB_TOKEN:api.github.com".to_string()));
+        assert!(github.is_bound(&b));
+
+        for p in PROVIDER_KEYS {
+            assert!(!p.agents.is_empty() && !p.hosts.is_empty() && !p.vault_keys.is_empty());
+            for raw in p.bindings(p.vault_keys[0]) {
+                let (parsed, inline) = crate::proxy::SecretBinding::parse_cli(&raw).unwrap();
+                assert!(inline.is_none(), "{raw}");
+                assert_eq!(parsed.secret_key, p.vault_keys[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn provider_key_live_only_with_placeholder() {
+        let openai = provider(OPENAI);
+        let env = vec![("OPENAI_API_KEY".to_string(), PROXY_PLACEHOLDER.to_string())];
+        assert!(openai.is_live(&env));
+        let real = vec![("OPENAI_API_KEY".to_string(), "sk-real".to_string())];
+        assert!(!openai.is_live(&real));
+        let env = vec![(
+            "COPILOT_GITHUB_TOKEN".to_string(),
+            PROXY_PLACEHOLDER.to_string(),
+        )];
+        assert!(provider("github").is_live(&env));
         assert!(
             PROXY_PLACEHOLDER.len() <= 20,
             "Claude Code stores the last 20 chars"
         );
+    }
+
+    #[test]
+    fn requested_providers_parsing() {
+        assert_eq!(requested_providers("").len(), 0);
+        assert_eq!(requested_providers("1").len(), PROVIDER_KEYS.len());
+        assert_eq!(requested_providers("ALL").len(), PROVIDER_KEYS.len());
+        assert_eq!(
+            requested_providers("openai, github"),
+            vec!["openai", "github"]
+        );
+        assert_eq!(requested_providers("nope"), Vec::<&str>::new());
     }
 
     use super::*;

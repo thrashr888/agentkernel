@@ -89,7 +89,7 @@ pub async fn local_rex_available(
 pub async fn open_in_rex(
     name: String,
     install_rex: Option<bool>,
-    add_claude_key: Option<bool>,
+    add_agent_keys: Option<Vec<String>>,
     state: State<'_, AppState>,
     server: State<'_, super::server::ServerProcess>,
 ) -> Result<crate::types::OpenInRexResult, String> {
@@ -102,7 +102,7 @@ pub async fn open_in_rex(
             .open_in_rex(
                 &name,
                 install_rex.unwrap_or(false),
-                add_claude_key.unwrap_or(false),
+                &add_agent_keys.unwrap_or_default(),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -116,6 +116,8 @@ pub async fn open_in_rex(
                 copied: false,
                 claude_key_available: false,
                 claude_ready: false,
+                agent_keys_available: Vec::new(),
+                agents_ready: Vec::new(),
             });
         }
         let copied = copy_to_clipboard(&prepared.url);
@@ -129,11 +131,13 @@ pub async fn open_in_rex(
             copied,
             claude_key_available: prepared.claude_key_available,
             claude_ready: prepared.claude_ready,
+            agent_keys_available: prepared.agent_keys_available,
+            agents_ready: prepared.agents_ready,
         })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (name, install_rex, add_claude_key, state, server);
+        let _ = (name, install_rex, add_agent_keys, state, server);
         Err("Open in Rex is only available on macOS.".into())
     }
 }

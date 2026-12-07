@@ -26,6 +26,18 @@ use anyhow::{Context, Result, bail};
 /// How long an Open in Rex client certificate lasts. Clicking again renews it.
 pub const OPEN_IN_REX_CERT_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// A vault key Open in Rex can route through the proxy for agent CLIs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentKeyOffer {
+    /// Provider id for `add_agent_keys`, such as `openai`.
+    pub id: String,
+    pub provider: String,
+    /// Vault key (and guest env var) that would be used.
+    pub vault_key: String,
+    /// Agents that use it.
+    pub agents: Vec<String>,
+}
+
 /// Result of preparing a sandbox as a Rex remote host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenInRex {
@@ -39,12 +51,19 @@ pub struct OpenInRex {
     pub ssh_config_changed: bool,
     pub cert_expires_in_secs: u64,
     /// The sandbox has no Claude key, and the vault has `ANTHROPIC_API_KEY`
-    /// that `add_claude_key` can bind through the proxy.
+    /// that `add_agent_keys` can bind through the proxy.
     #[serde(default)]
     pub claude_key_available: bool,
     /// Claude Code in SSH sessions is set to start signed in with the proxy key.
     #[serde(default)]
     pub claude_ready: bool,
+    /// Provider keys in the vault that this sandbox doesn't route yet;
+    /// `add_agent_keys` binds them through the proxy.
+    #[serde(default)]
+    pub agent_keys_available: Vec<AgentKeyOffer>,
+    /// Agents whose provider key reaches SSH sessions through the proxy.
+    #[serde(default)]
+    pub agents_ready: Vec<String>,
     /// `ready`, or `rex_missing` when the sandbox has no `rex` binary and the
     /// caller didn't ask to install it. Nothing is changed in that case.
     #[serde(default = "open_in_rex_ready")]
@@ -6279,7 +6298,7 @@ impl VmManager {
         &mut self,
         name: &str,
         install_rex: bool,
-        add_claude_key: bool,
+        add_agent_keys: &[&str],
     ) -> Result<OpenInRex> {
         use crate::backend::BackendType;
         use crate::rex_open;
@@ -6290,12 +6309,21 @@ impl VmManager {
             .get(name)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' not found", name))?;
-        let claude_key_bound = rex_open::binds_claude_key(&state.secret_bindings);
-        let vault_has_claude_key = SecretVault::new(SecretBackend::default())
-            .get(rex_open::CLAUDE_KEY_NAME)
-            .ok()
-            .flatten()
-            .is_some();
+        // Per provider: the first of its vault keys that's set, and whether
+        // the sandbox already routes a key to its hosts.
+        let vault = SecretVault::new(SecretBackend::default());
+        let provider_keys: Vec<(&rex_open::ProviderKey, Option<&str>, bool)> =
+            rex_open::PROVIDER_KEYS
+                .iter()
+                .map(|spec| {
+                    let vault_key = spec
+                        .vault_keys
+                        .iter()
+                        .copied()
+                        .find(|k| vault.get(k).ok().flatten().is_some());
+                    (spec, vault_key, spec.is_bound(&state.secret_bindings))
+                })
+                .collect();
         let placeholder = |status: &str| OpenInRex {
             url: rex_open::rex_url(name),
             alias: rex_open::host_alias(name),
@@ -6304,22 +6332,32 @@ impl VmManager {
             cert_expires_in_secs: 0,
             claude_key_available: false,
             claude_ready: false,
+            agent_keys_available: Vec::new(),
+            agents_ready: Vec::new(),
             status: status.to_string(),
         };
 
-        // Bind the vault's Claude key through the proxy. The proxy and the
+        // Bind the requested vault keys through the proxy. The proxy and the
         // guest's placeholder env start with the sandbox, so the caller
         // restarts it and asks again.
-        if add_claude_key && !claude_key_bound {
-            if !vault_has_claude_key {
+        if !add_agent_keys.is_empty() {
+            let mut bindings = state.secret_bindings.clone();
+            let before = bindings.len();
+            for (spec, vault_key, bound) in &provider_keys {
+                if !add_agent_keys.contains(&spec.id) || *bound {
+                    continue;
+                }
+                if let Some(key) = vault_key {
+                    bindings.extend(spec.bindings(key));
+                }
+            }
+            if bindings.len() == before {
                 bail!(
-                    "There's no {} in the AgentKernel vault. Add it with `agentkernel secret set {}`.",
-                    rex_open::CLAUDE_KEY_NAME,
-                    rex_open::CLAUDE_KEY_NAME
+                    "None of those keys are in the AgentKernel vault. Add one with \
+                     `agentkernel secret set ANTHROPIC_API_KEY` (or OPENAI_API_KEY, GEMINI_API_KEY, \
+                     GITHUB_TOKEN, OPENROUTER_API_KEY)."
                 );
             }
-            let mut bindings = state.secret_bindings.clone();
-            bindings.push(rex_open::CLAUDE_KEY_BINDING.to_string());
             self.set_secret_bindings(name, &bindings)?;
             return Ok(placeholder("restart_needed"));
         }
@@ -6389,12 +6427,32 @@ impl VmManager {
         }
         let env = rex_open::parse_env0(&env_out.stdout);
         let proxied = rex_open::has_proxy(&env);
-        let claude_proxied = proxied && rex_open::has_claude_placeholder(&env);
-        if claude_key_bound && vault_has_claude_key && !claude_proxied {
+        let live: Vec<&rex_open::ProviderKey> = provider_keys
+            .iter()
+            .filter(|(spec, _, _)| proxied && spec.is_live(&env))
+            .map(|(spec, _, _)| *spec)
+            .collect();
+        if provider_keys.iter().any(|(spec, key, bound)| {
+            *bound && key.is_some() && !live.iter().any(|l| l.id == spec.id)
+        }) {
             // Bound but not live: the sandbox started before the binding.
             return Ok(placeholder("restart_needed"));
         }
-        let claude_key_available = !claude_key_bound && vault_has_claude_key;
+        let agent_keys_available: Vec<AgentKeyOffer> = provider_keys
+            .iter()
+            .filter(|(_, _, bound)| !bound)
+            .filter_map(|(spec, key, _)| {
+                key.map(|key| AgentKeyOffer {
+                    id: spec.id.to_string(),
+                    provider: spec.provider.to_string(),
+                    vault_key: key.to_string(),
+                    agents: spec.agents.iter().map(|a| a.to_string()).collect(),
+                })
+            })
+            .collect();
+        let claude_key_available = agent_keys_available
+            .iter()
+            .any(|k| k.id == rex_open::ANTHROPIC);
         let block = rex_open::sshd_setenv_block(&env);
         let apply = self
             .exec_internal(
@@ -6410,41 +6468,60 @@ impl VmManager {
             );
         }
 
-        // Let Claude Code start signed in with the proxy's placeholder key.
-        let claude_ready = if claude_proxied {
-            match self
-                .exec_internal(
-                    name,
-                    &[
-                        "sh",
-                        "-c",
-                        rex_open::CLAUDE_ONBOARD_SCRIPT,
-                        "sh",
-                        rex_open::SSH_USER,
-                        rex_open::PROXY_PLACEHOLDER,
-                    ],
-                    Some("root"),
-                )
-                .await
-            {
-                Ok(out) if out.exit_code == 0 => true,
-                Ok(out) => {
-                    eprintln!(
-                        "Warning: couldn't set up Claude Code sign-in in '{}' (exit {}): {}",
+        // Let agents start signed in with the proxy's placeholder key. Claude
+        // Code and Codex keep sign-in state in files; the others read the
+        // key from its env var.
+        let mut claude_ready = false;
+        let mut agents_ready: Vec<String> = Vec::new();
+        for spec in &live {
+            let script = match spec.id {
+                rex_open::ANTHROPIC => Some(("Claude Code", rex_open::CLAUDE_ONBOARD_SCRIPT)),
+                rex_open::OPENAI => Some(("Codex", rex_open::CODEX_ONBOARD_SCRIPT)),
+                _ => None,
+            };
+            let mut failed: Option<&str> = None;
+            if let Some((agent, script)) = script {
+                let result = self
+                    .exec_internal(
                         name,
-                        out.exit_code,
-                        out.stderr.trim()
-                    );
-                    false
-                }
-                Err(e) => {
-                    eprintln!("Warning: couldn't set up Claude Code sign-in in '{name}': {e:#}");
-                    false
+                        &[
+                            "sh",
+                            "-c",
+                            script,
+                            "sh",
+                            rex_open::SSH_USER,
+                            rex_open::PROXY_PLACEHOLDER,
+                        ],
+                        Some("root"),
+                    )
+                    .await;
+                match result {
+                    Ok(out) if out.exit_code == 0 => {}
+                    Ok(out) => {
+                        eprintln!(
+                            "Warning: couldn't set up {} sign-in in '{}' (exit {}): {}",
+                            agent,
+                            name,
+                            out.exit_code,
+                            out.stderr.trim()
+                        );
+                        failed = Some(agent);
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: couldn't set up {agent} sign-in in '{name}': {e:#}");
+                        failed = Some(agent);
+                    }
                 }
             }
-        } else {
-            false
-        };
+            if spec.id == rex_open::ANTHROPIC && failed.is_none() {
+                claude_ready = true;
+            }
+            for agent in spec.agents {
+                if Some(*agent) != failed && !agents_ready.iter().any(|a| a == agent) {
+                    agents_ready.push(agent.to_string());
+                }
+            }
+        }
 
         let host_key = self
             .exec_internal(
@@ -6496,6 +6573,8 @@ impl VmManager {
             cert_expires_in_secs: OPEN_IN_REX_CERT_TTL_SECS,
             claude_key_available,
             claude_ready,
+            agent_keys_available,
+            agents_ready,
             status: "ready".to_string(),
         })
     }

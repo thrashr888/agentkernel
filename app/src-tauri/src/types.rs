@@ -846,8 +846,21 @@ pub struct OpenInRexServer {
     pub claude_key_available: bool,
     #[serde(default)]
     pub claude_ready: bool,
+    #[serde(default)]
+    pub agent_keys_available: Vec<AgentKeyOffer>,
+    #[serde(default)]
+    pub agents_ready: Vec<String>,
     #[serde(default = "ready_status")]
     pub status: String,
+}
+
+/// A vault key the server can route through the proxy for agent CLIs.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct AgentKeyOffer {
+    pub id: String,
+    pub provider: String,
+    pub vault_key: String,
+    pub agents: Vec<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -872,6 +885,10 @@ pub struct OpenInRexResult {
     pub claude_key_available: bool,
     /// Claude Code in Rex sessions starts signed in through the proxy.
     pub claude_ready: bool,
+    /// Vault keys this sandbox could use through the proxy.
+    pub agent_keys_available: Vec<AgentKeyOffer>,
+    /// Agents whose key reaches Rex sessions through the proxy.
+    pub agents_ready: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]

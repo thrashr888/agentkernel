@@ -85,11 +85,11 @@ export const api = {
   getSandboxLogs: (name: string) =>
     invoke<AuditLogEntry[]>("get_sandbox_logs", { name }),
   openTerminal: (name: string) => invoke<void>("open_terminal", { name }),
-  openInRex: (name: string, installRex = false, addClaudeKey = false) =>
+  openInRex: (name: string, installRex = false, addAgentKeys: string[] = []) =>
     invoke<OpenInRexResult>("open_in_rex", {
       name,
       install_rex: installRex,
-      add_claude_key: addClaudeKey,
+      add_agent_keys: addAgentKeys,
     }),
   quickstartAgent: (agent: string, name: string) =>
     invoke<string>("quickstart_agent", { agent, name }),

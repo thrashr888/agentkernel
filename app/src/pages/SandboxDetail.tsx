@@ -49,7 +49,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
 import { toast } from "@/components/ui/use-toast";
 import { formatDate } from "@/lib/utils";
-import type { RunOutput, DetachedCommand, AuditLogEntry, LlmUsageEntry } from "@/lib/types";
+import type { AgentKeyOffer, RunOutput, DetachedCommand, AuditLogEntry, LlmUsageEntry } from "@/lib/types";
 
 interface CommandEntry {
   command: string;
@@ -251,9 +251,12 @@ export function SandboxDetail() {
 
   // One click: the server installs the Rex server binary inside the sandbox
   // only when it isn't there yet. Rex for Mac on this computer is separate.
-  // "Add Claude key" binds the vault's ANTHROPIC_API_KEY through the secret
-  // proxy, which only starts with the sandbox, so that path restarts it.
-  const [claudeKeyAvailable, setClaudeKeyAvailable] = useState(false);
+  // "Add agent keys" binds chosen vault keys (Anthropic, OpenAI, Gemini,
+  // GitHub, OpenRouter) through the secret proxy, which only starts with the
+  // sandbox, so that path restarts it.
+  const [keyOffers, setKeyOffers] = useState<AgentKeyOffer[]>([]);
+  const [keyPickerOpen, setKeyPickerOpen] = useState(false);
+  const [pickedKeys, setPickedKeys] = useState<string[]>([]);
   const restartSandbox = async () => {
     await api.stopSandbox(name ?? "");
     await api.startSandbox(name ?? "");
@@ -261,36 +264,42 @@ export function SandboxDetail() {
     void queryClient.invalidateQueries({ queryKey: ["sandboxes"] });
   };
   const openInRexMutation = useMutation({
-    mutationFn: async ({ start, addClaudeKey }: { start: boolean; addClaudeKey: boolean }) => {
+    mutationFn: async ({ start, addKeys }: { start: boolean; addKeys: string[] }) => {
       if (start) {
         await api.startSandbox(name ?? "");
         void queryClient.invalidateQueries({ queryKey: ["sandbox", name] });
         void queryClient.invalidateQueries({ queryKey: ["sandboxes"] });
       }
-      let result = await api.openInRex(name ?? "", true, addClaudeKey);
+      let result = await api.openInRex(name ?? "", true, addKeys);
       if (result.opened === "restart_needed") {
         await restartSandbox();
-        result = await api.openInRex(name ?? "", true, false);
+        result = await api.openInRex(name ?? "", true, []);
       }
       return result;
     },
-    onMutate: ({ start, addClaudeKey }) => {
-      const message = addClaudeKey
-        ? "Adding the Claude key and restarting the sandbox…"
-        : start
-          ? "Starting the sandbox for Rex…"
-          : "Setting up Rex. The first time, this adds Rex's server inside the sandbox and can take a minute…";
+    onMutate: ({ start, addKeys }) => {
+      const message =
+        addKeys.length > 0
+          ? "Adding the agent keys and restarting the sandbox…"
+          : start
+            ? "Starting the sandbox for Rex…"
+            : "Setting up Rex. The first time, this adds Rex's server inside the sandbox and can take a minute…";
       return { toastId: toast(message) };
     },
     onSuccess: (result, _vars, context) => {
-      setClaudeKeyAvailable(result.claude_key_available);
-      const keyNote = result.claude_ready
-        ? " Claude Code starts signed in through the key proxy."
-        : result.key_proxy
-          ? ""
-          : result.claude_key_available
-            ? " This sandbox has no Claude key. Choose Add Claude key to use the one in your vault."
-            : " This sandbox has no key proxy, so Claude inside it has no API key.";
+      setKeyOffers(result.agent_keys_available ?? []);
+      setPickedKeys((result.agent_keys_available ?? []).map((k) => k.id));
+      setKeyPickerOpen(false);
+      const ready = result.agents_ready ?? [];
+      const offers = result.agent_keys_available ?? [];
+      const keyNote =
+        ready.length > 0
+          ? ` Signed in through the key proxy: ${ready.join(", ")}.`
+          : offers.length > 0
+            ? " This sandbox has no agent keys yet. Choose Add agent keys to use the ones in your vault."
+            : result.key_proxy
+              ? ""
+              : " This sandbox has no key proxy, so agents inside it have no API keys.";
       const message =
         result.opened === "session"
           ? `Opened a Rex session on ${result.alias}.${keyNote}`
@@ -776,7 +785,7 @@ export function SandboxDetail() {
           type="button"
           className="inline-flex items-center gap-1 text-xs text-blue-500 hover:underline disabled:opacity-50"
           onClick={() =>
-            openInRexMutation.mutate({ start: !isRunning, addClaudeKey: false })
+            openInRexMutation.mutate({ start: !isRunning, addKeys: [] })
           }
           disabled={openInRexMutation.isPending}
           title="Add this sandbox to Rex for Mac as a remote host"
@@ -788,18 +797,67 @@ export function SandboxDetail() {
               : "Start and open in Rex"}
           <ExternalLink className="h-3 w-3" />
         </button>
-        {claudeKeyAvailable && (
+        {keyOffers.length > 0 && (
           <button
             type="button"
             className="inline-flex items-center gap-1 text-xs text-blue-500 hover:underline disabled:opacity-50"
-            onClick={() => openInRexMutation.mutate({ start: false, addClaudeKey: true })}
+            onClick={() => setKeyPickerOpen((open) => !open)}
             disabled={openInRexMutation.isPending}
-            title="Use the ANTHROPIC_API_KEY in your AgentKernel vault through the key proxy. The key never enters the sandbox. Restarts the sandbox, like Stop then Start."
+            aria-expanded={keyPickerOpen}
           >
-            Add Claude key and restart
+            Add agent keys…
           </button>
         )}
       </div>
+      {keyPickerOpen && keyOffers.length > 0 && (
+        <div className="mt-2 max-w-xl rounded-md border p-3 text-xs">
+          <p className="mb-2 text-muted-foreground">
+            These keys are in your AgentKernel vault. The key proxy adds them to
+            each agent's API calls, so the real keys never enter the sandbox.
+            Adding keys restarts the sandbox, like Stop then Start.
+          </p>
+          <div className="space-y-1.5">
+            {keyOffers.map((offer) => (
+              <label key={offer.id} className="flex cursor-pointer items-start gap-2 select-none">
+                <input
+                  type="checkbox"
+                  checked={pickedKeys.includes(offer.id)}
+                  onChange={(e) =>
+                    setPickedKeys((keys) =>
+                      e.target.checked ? [...keys, offer.id] : keys.filter((k) => k !== offer.id),
+                    )
+                  }
+                  className="mt-0.5 h-3.5 w-3.5 rounded border-neutral-400 accent-neutral-700"
+                />
+                <span>
+                  <span className="font-medium">{offer.provider}</span>{" "}
+                  <span className="font-mono text-muted-foreground">{offer.vault_key}</span>
+                  <span className="block text-muted-foreground">
+                    For {offer.agents.join(", ")}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <div className="mt-3 flex gap-3">
+            <button
+              type="button"
+              className="text-xs text-blue-500 hover:underline disabled:opacity-50"
+              onClick={() => openInRexMutation.mutate({ start: !isRunning, addKeys: pickedKeys })}
+              disabled={openInRexMutation.isPending || pickedKeys.length === 0}
+            >
+              Add {pickedKeys.length === 1 ? "key" : "keys"}, restart and open in Rex
+            </button>
+            <button
+              type="button"
+              className="text-xs text-muted-foreground hover:underline"
+              onClick={() => setKeyPickerOpen(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       <Tabs defaultValue="inspect">
         <TabsList>
