@@ -30,6 +30,15 @@ What it does:
   terminal reaches Anthropic through the proxy. Only the proxy address, its
   CA bundle and the `ak-proxy-managed` placeholder are copied, never a real
   key.
+- When Claude's key goes through the proxy, marks Claude Code's onboarding
+  done for the `sandbox` user and pre-approves the `ak-proxy-managed`
+  placeholder in `~/.claude.json`, so `claude` starts signed in instead of
+  showing the login picker.
+- If the sandbox has no Claude key but your AgentKernel vault has
+  `ANTHROPIC_API_KEY`, the page shows **Add Claude key and restart**. It binds
+  that key to `api.anthropic.com` through the secret proxy (the guest only
+  sees the placeholder), restarts the sandbox so the proxy starts, and opens
+  it in Rex. A restart works like Stop then Start.
 - Signs a 24-hour client certificate and writes the alias
   `ak-<sandbox>` to `~/.agentkernel/ssh/rex/<sandbox>.conf`, with the
   sandbox's host key pinned. The first time, it adds

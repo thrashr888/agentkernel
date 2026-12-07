@@ -842,6 +842,10 @@ pub struct OpenInRexServer {
     pub key_proxy: bool,
     pub ssh_config_changed: bool,
     pub cert_expires_in_secs: u64,
+    #[serde(default)]
+    pub claude_key_available: bool,
+    #[serde(default)]
+    pub claude_ready: bool,
     #[serde(default = "ready_status")]
     pub status: String,
 }
@@ -860,9 +864,14 @@ pub struct OpenInRexResult {
     pub ssh_config_changed: bool,
     /// "session" when Rex opened a new session on the saved host,
     /// "add_host" when Rex is showing its servers to add the host,
-    /// "rex_missing" when the sandbox has no Rex and nothing was changed.
+    /// "rex_missing" when the sandbox has no Rex and nothing was changed,
+    /// "restart_needed" when the sandbox must restart to start its key proxy.
     pub opened: String,
     pub copied: bool,
+    /// The vault has a Claude key this sandbox could use through the proxy.
+    pub claude_key_available: bool,
+    /// Claude Code in Rex sessions starts signed in through the proxy.
+    pub claude_ready: bool,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]

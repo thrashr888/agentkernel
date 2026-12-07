@@ -5504,10 +5504,13 @@ async fn handle_open_in_rex(
             ),
         );
     }
-    let install_rex = req
-        .uri()
-        .query()
-        .is_some_and(|query| query.split('&').any(|pair| pair == "install_rex=1"));
+    let query_flag = |flag: &str| {
+        req.uri()
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair == flag))
+    };
+    let install_rex = query_flag("install_rex=1");
+    let add_claude_key = query_flag("add_claude_key=1");
 
     #[cfg(feature = "enterprise")]
     let identity = extract_identity(&req, &state).await;
@@ -5542,7 +5545,7 @@ async fn handle_open_in_rex(
         return response;
     }
 
-    match manager.open_in_rex(name, install_rex).await {
+    match manager.open_in_rex(name, install_rex, add_claude_key).await {
         Ok(result) => json_response(StatusCode::OK, &ApiResponse::success(result)),
         Err(error) => json_response(
             StatusCode::CONFLICT,

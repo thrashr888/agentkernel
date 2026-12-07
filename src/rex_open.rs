@@ -100,6 +100,64 @@ pub fn has_proxy(env: &[(String, String)]) -> bool {
         .any(|(name, _)| name == "HTTPS_PROXY" || name == "https_proxy")
 }
 
+/// Vault key and binding Open in Rex adds when a sandbox has no Claude key.
+/// The proxy sends the real key as `x-api-key` to api.anthropic.com; the
+/// guest only ever sees the placeholder.
+pub const CLAUDE_KEY_NAME: &str = "ANTHROPIC_API_KEY";
+pub const CLAUDE_KEY_HOST: &str = "api.anthropic.com";
+pub const CLAUDE_KEY_BINDING: &str = "ANTHROPIC_API_KEY:api.anthropic.com:x-api-key";
+
+/// Whether any of the sandbox's secret bindings targets api.anthropic.com.
+pub fn binds_claude_key(bindings: &[String]) -> bool {
+    bindings.iter().any(|raw| {
+        crate::proxy::SecretBinding::parse_cli(raw)
+            .map(|(b, _)| b.target_host.eq_ignore_ascii_case(CLAUDE_KEY_HOST))
+            .unwrap_or(false)
+    })
+}
+
+/// Whether Claude Code in the guest gets its key through the proxy.
+pub fn has_claude_placeholder(env: &[(String, String)]) -> bool {
+    env.iter()
+        .any(|(name, value)| name == CLAUDE_KEY_NAME && value == PROXY_PLACEHOLDER)
+}
+
+/// Shell run inside the guest (as root) so Claude Code starts signed in with
+/// the proxy's placeholder key instead of showing the login picker: it marks
+/// onboarding done and pre-approves the placeholder (Claude Code stores the
+/// last 20 characters of approved keys). `$1` is the SSH user and `$2` the
+/// placeholder. Uses node to merge into an existing ~/.claude.json; without
+/// node it only writes a missing file.
+pub const CLAUDE_ONBOARD_SCRIPT: &str = r##"set -e
+u="$1"; key="$2"
+home=$(awk -F: -v u="$u" '$1 == u { print $6 }' /etc/passwd)
+[ -n "$home" ] && [ -d "$home" ] || exit 3
+f="$home/.claude.json"
+if command -v node >/dev/null 2>&1; then
+  node -e '
+const fs = require("fs");
+const [f, key] = process.argv.slice(1);
+let c = {};
+try { c = JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) {}
+if (typeof c !== "object" || c === null || Array.isArray(c)) c = {};
+c.hasCompletedOnboarding = true;
+const r = (c.customApiKeyResponses && typeof c.customApiKeyResponses === "object") ? c.customApiKeyResponses : {};
+const tail = key.slice(-20);
+r.approved = Array.isArray(r.approved) ? r.approved : [];
+if (!r.approved.includes(tail)) r.approved.push(tail);
+r.rejected = Array.isArray(r.rejected) ? r.rejected.filter((k) => k !== tail) : [];
+c.customApiKeyResponses = r;
+fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+' "$f" "$key"
+elif [ ! -s "$f" ]; then
+  printf '{"hasCompletedOnboarding":true,"customApiKeyResponses":{"approved":["%s"],"rejected":[]}}\n' "$key" > "$f"
+else
+  exit 4
+fi
+chown "$u" "$f" 2>/dev/null || true
+chmod 600 "$f"
+"##;
+
 /// Shell run inside the guest (as root) that replaces the managed block in
 /// sshd_config, checks the config, and reloads sshd. The block is passed as
 /// the first argument so nothing is interpolated into the script.
@@ -340,6 +398,33 @@ pub fn write_host_files(paths: &RexPaths, files: &HostFiles<'_>) -> Result<bool>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_key_binding_detection() {
+        assert!(binds_claude_key(&[CLAUDE_KEY_BINDING.to_string()]));
+        assert!(binds_claude_key(&["MY_KEY:API.anthropic.com".to_string()]));
+        assert!(!binds_claude_key(&[
+            "OPENAI_API_KEY:api.openai.com".to_string()
+        ]));
+        assert!(!binds_claude_key(&[]));
+        let (b, inline) = crate::proxy::SecretBinding::parse_cli(CLAUDE_KEY_BINDING).unwrap();
+        assert!(inline.is_none());
+        assert_eq!(b.secret_key, CLAUDE_KEY_NAME);
+        assert_eq!(b.header_name, "x-api-key");
+        assert_eq!(b.header_prefix, "");
+    }
+
+    #[test]
+    fn claude_placeholder_detection() {
+        let env = vec![(CLAUDE_KEY_NAME.to_string(), PROXY_PLACEHOLDER.to_string())];
+        assert!(has_claude_placeholder(&env));
+        let real = vec![(CLAUDE_KEY_NAME.to_string(), "sk-ant-real".to_string())];
+        assert!(!has_claude_placeholder(&real));
+        assert!(
+            PROXY_PLACEHOLDER.len() <= 20,
+            "Claude Code stores the last 20 chars"
+        );
+    }
+
     use super::*;
 
     const REAL_KEY: &str = "sk-ant-api03-REALSECRETVALUE";

@@ -38,6 +38,13 @@ pub struct OpenInRex {
     /// Whether the Include line was just added to `~/.ssh/config`.
     pub ssh_config_changed: bool,
     pub cert_expires_in_secs: u64,
+    /// The sandbox has no Claude key, and the vault has `ANTHROPIC_API_KEY`
+    /// that `add_claude_key` can bind through the proxy.
+    #[serde(default)]
+    pub claude_key_available: bool,
+    /// Claude Code in SSH sessions is set to start signed in with the proxy key.
+    #[serde(default)]
+    pub claude_ready: bool,
     /// `ready`, or `rex_missing` when the sandbox has no `rex` binary and the
     /// caller didn't ask to install it. Nothing is changed in that case.
     #[serde(default = "open_in_rex_ready")]
@@ -2478,7 +2485,7 @@ impl VmManager {
                             let proxy_addr = handle.addr;
                             let proxy_host = match backend {
                                 BackendType::Apple => {
-                                    format!("192.168.64.1:{}", proxy_addr.port())
+                                    format!("{}:{}", proxy_addr.ip(), proxy_addr.port())
                                 }
                                 BackendType::Docker | BackendType::Podman => {
                                     if cfg!(target_os = "macos") {
@@ -3071,8 +3078,8 @@ impl VmManager {
                         // Determine the proxy host for the sandbox to reach
                         let proxy_host = match backend {
                             BackendType::Apple => {
-                                // Apple VMs reach host at gateway 192.168.64.1
-                                format!("192.168.64.1:{}", proxy_addr.port())
+                                // Apple VMs reach the host at the vmnet gateway the proxy is bound to
+                                format!("{}:{}", proxy_addr.ip(), proxy_addr.port())
                             }
                             BackendType::Docker | BackendType::Podman => {
                                 if cfg!(target_os = "macos") {
@@ -3221,7 +3228,7 @@ impl VmManager {
                                 let proxy_addr = handle.addr;
                                 let proxy_host = match backend {
                                     BackendType::Apple => {
-                                        format!("192.168.64.1:{}", proxy_addr.port())
+                                        format!("{}:{}", proxy_addr.ip(), proxy_addr.port())
                                     }
                                     BackendType::Docker | BackendType::Podman => {
                                         if cfg!(target_os = "macos") {
@@ -6268,7 +6275,12 @@ impl VmManager {
     /// Mac only, copies the secret proxy's settings (never a real key) into
     /// SSH sessions, signs a fresh client certificate, and writes the
     /// `ak-<name>` alias with a pinned host key.
-    pub async fn open_in_rex(&mut self, name: &str, install_rex: bool) -> Result<OpenInRex> {
+    pub async fn open_in_rex(
+        &mut self,
+        name: &str,
+        install_rex: bool,
+        add_claude_key: bool,
+    ) -> Result<OpenInRex> {
         use crate::backend::BackendType;
         use crate::rex_open;
 
@@ -6278,6 +6290,39 @@ impl VmManager {
             .get(name)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' not found", name))?;
+        let claude_key_bound = rex_open::binds_claude_key(&state.secret_bindings);
+        let vault_has_claude_key = SecretVault::new(SecretBackend::default())
+            .get(rex_open::CLAUDE_KEY_NAME)
+            .ok()
+            .flatten()
+            .is_some();
+        let placeholder = |status: &str| OpenInRex {
+            url: rex_open::rex_url(name),
+            alias: rex_open::host_alias(name),
+            key_proxy: false,
+            ssh_config_changed: false,
+            cert_expires_in_secs: 0,
+            claude_key_available: false,
+            claude_ready: false,
+            status: status.to_string(),
+        };
+
+        // Bind the vault's Claude key through the proxy. The proxy and the
+        // guest's placeholder env start with the sandbox, so the caller
+        // restarts it and asks again.
+        if add_claude_key && !claude_key_bound {
+            if !vault_has_claude_key {
+                bail!(
+                    "There's no {} in the AgentKernel vault. Add it with `agentkernel secret set {}`.",
+                    rex_open::CLAUDE_KEY_NAME,
+                    rex_open::CLAUDE_KEY_NAME
+                );
+            }
+            let mut bindings = state.secret_bindings.clone();
+            bindings.push(rex_open::CLAUDE_KEY_BINDING.to_string());
+            self.set_secret_bindings(name, &bindings)?;
+            return Ok(placeholder("restart_needed"));
+        }
         if !self.is_running(name) {
             bail!("Start the sandbox first. Open in Rex needs it running.");
         }
@@ -6292,14 +6337,7 @@ impl VmManager {
         // Check for Rex before changing anything in the sandbox.
         if !self.has_rex(name).await? {
             if !install_rex {
-                return Ok(OpenInRex {
-                    url: rex_open::rex_url(name),
-                    alias: rex_open::host_alias(name),
-                    key_proxy: false,
-                    ssh_config_changed: false,
-                    cert_expires_in_secs: 0,
-                    status: "rex_missing".to_string(),
-                });
+                return Ok(placeholder("rex_missing"));
             }
             self.install_rex(name).await?;
         }
@@ -6351,6 +6389,12 @@ impl VmManager {
         }
         let env = rex_open::parse_env0(&env_out.stdout);
         let proxied = rex_open::has_proxy(&env);
+        let claude_proxied = proxied && rex_open::has_claude_placeholder(&env);
+        if claude_key_bound && vault_has_claude_key && !claude_proxied {
+            // Bound but not live: the sandbox started before the binding.
+            return Ok(placeholder("restart_needed"));
+        }
+        let claude_key_available = !claude_key_bound && vault_has_claude_key;
         let block = rex_open::sshd_setenv_block(&env);
         let apply = self
             .exec_internal(
@@ -6365,6 +6409,42 @@ impl VmManager {
                 apply.stderr.trim()
             );
         }
+
+        // Let Claude Code start signed in with the proxy's placeholder key.
+        let claude_ready = if claude_proxied {
+            match self
+                .exec_internal(
+                    name,
+                    &[
+                        "sh",
+                        "-c",
+                        rex_open::CLAUDE_ONBOARD_SCRIPT,
+                        "sh",
+                        rex_open::SSH_USER,
+                        rex_open::PROXY_PLACEHOLDER,
+                    ],
+                    Some("root"),
+                )
+                .await
+            {
+                Ok(out) if out.exit_code == 0 => true,
+                Ok(out) => {
+                    eprintln!(
+                        "Warning: couldn't set up Claude Code sign-in in '{}' (exit {}): {}",
+                        name,
+                        out.exit_code,
+                        out.stderr.trim()
+                    );
+                    false
+                }
+                Err(e) => {
+                    eprintln!("Warning: couldn't set up Claude Code sign-in in '{name}': {e:#}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
 
         let host_key = self
             .exec_internal(
@@ -6414,6 +6494,8 @@ impl VmManager {
             key_proxy: proxied,
             ssh_config_changed,
             cert_expires_in_secs: OPEN_IN_REX_CERT_TTL_SECS,
+            claude_key_available,
+            claude_ready,
             status: "ready".to_string(),
         })
     }
@@ -6606,17 +6688,59 @@ pub const PROXY_LISTEN_ENV: &str = "AGENTKERNEL_PROXY_LISTEN_ADDR";
 /// - Docker/Podman on macOS: `127.0.0.1` (Docker Desktop forwards
 ///   `host.docker.internal` to host loopback)
 /// - Docker/Podman on Linux: `172.17.0.1` (the docker0 bridge)
-/// - Apple Containers: `192.168.64.1` (the vmnet gateway)
+/// - Apple Containers: the `default` network's gateway from
+///   `container network inspect`, else `192.168.64.1`
 /// - everything else: `127.0.0.1`
 ///
 /// `AGENTKERNEL_PROXY_LISTEN_ADDR` overrides this. A wildcard override
 /// (`0.0.0.0` or `::`) is refused.
 pub(crate) fn proxy_listen_addr(backend: BackendType) -> Result<std::net::SocketAddr> {
-    resolve_proxy_listen_addr(
-        backend,
-        cfg!(target_os = "macos"),
-        std::env::var(PROXY_LISTEN_ENV).ok().as_deref(),
-    )
+    let override_addr = std::env::var(PROXY_LISTEN_ENV).ok();
+    if backend == BackendType::Apple
+        && override_addr
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        && let Some(gateway) = apple_network_gateway()
+    {
+        return Ok(std::net::SocketAddr::new(gateway.into(), 0));
+    }
+    resolve_proxy_listen_addr(backend, cfg!(target_os = "macos"), override_addr.as_deref())
+}
+
+/// Host address of Apple's `default` container network. It isn't always
+/// `192.168.64.1`: macOS picks the vmnet subnet (for example
+/// `192.168.66.0/24`), and the proxy must bind the address that exists.
+fn apple_network_gateway() -> Option<std::net::Ipv4Addr> {
+    static GATEWAY: std::sync::OnceLock<Option<std::net::Ipv4Addr>> = std::sync::OnceLock::new();
+    *GATEWAY.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let out = std::process::Command::new("container")
+            .args(["network", "inspect", "default"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_apple_network_gateway(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+fn parse_apple_network_gateway(json: &str) -> Option<std::net::Ipv4Addr> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let network = match &value {
+        serde_json::Value::Array(items) => items.first()?,
+        other => other,
+    };
+    let ip: std::net::Ipv4Addr = network
+        .pointer("/status/ipv4Gateway")?
+        .as_str()?
+        .parse()
+        .ok()?;
+    (ip.is_private() && !ip.is_unspecified()).then_some(ip)
 }
 
 fn resolve_proxy_listen_addr(
@@ -6671,6 +6795,25 @@ mod tests {
         assert!(r(d, true, Some("0.0.0.0:0")).is_err());
         assert!(r(d, true, Some("[::]:0")).is_err());
         assert!(r(d, true, Some("[::ffff:0.0.0.0]:0")).is_err());
+    }
+
+    #[test]
+    fn apple_network_gateway_is_read_from_container_inspect() {
+        let json = r#"[{"id":"default","status":{"ipv4Gateway":"192.168.66.1","ipv4Subnet":"192.168.66.0/24"}}]"#;
+        assert_eq!(
+            super::parse_apple_network_gateway(json),
+            Some("192.168.66.1".parse().unwrap())
+        );
+        assert_eq!(super::parse_apple_network_gateway("[]"), None);
+        assert_eq!(super::parse_apple_network_gateway("not json"), None);
+        assert_eq!(
+            super::parse_apple_network_gateway(r#"[{"status":{"ipv4Gateway":"0.0.0.0"}}]"#),
+            None
+        );
+        assert_eq!(
+            super::parse_apple_network_gateway(r#"[{"status":{"ipv4Gateway":"8.8.8.8"}}]"#),
+            None
+        );
     }
 
     #[test]
