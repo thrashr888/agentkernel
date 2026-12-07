@@ -29,6 +29,7 @@ mod firecracker_client;
 mod full_state;
 mod git_utils;
 mod git_worktree;
+mod guest_agent_stamp;
 mod http_api;
 mod hyperlight_backend;
 mod image_builder;
