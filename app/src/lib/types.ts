@@ -149,6 +149,19 @@ export interface OpenInRexResult {
   claude_key_available: boolean;
   /** Claude Code in Rex sessions starts signed in through the proxy. */
   claude_ready: boolean;
+  /** Vault keys this sandbox could use through the proxy. */
+  agent_keys_available: AgentKeyOffer[];
+  /** Agents whose key reaches Rex sessions through the proxy. */
+  agents_ready: string[];
+}
+
+export interface AgentKeyOffer {
+  /** Provider id, such as "openai". */
+  id: string;
+  provider: string;
+  /** Vault key (and env var in the sandbox), such as "OPENAI_API_KEY". */
+  vault_key: string;
+  agents: string[];
 }
 
 export interface LocalRexSandbox {

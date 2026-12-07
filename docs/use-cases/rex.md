@@ -30,15 +30,29 @@ What it does:
   terminal reaches Anthropic through the proxy. Only the proxy address, its
   CA bundle and the `ak-proxy-managed` placeholder are copied, never a real
   key.
-- When Claude's key goes through the proxy, marks Claude Code's onboarding
-  done for the `sandbox` user and pre-approves the `ak-proxy-managed`
-  placeholder in `~/.claude.json`, so `claude` starts signed in instead of
-  showing the login picker.
-- If the sandbox has no Claude key but your AgentKernel vault has
-  `ANTHROPIC_API_KEY`, the page shows **Add Claude key and restart**. It binds
-  that key to `api.anthropic.com` through the secret proxy (the guest only
-  sees the placeholder), restarts the sandbox so the proxy starts, and opens
-  it in Rex. A restart works like Stop then Start.
+- If your AgentKernel vault has agent keys this sandbox doesn't use yet, the
+  page shows **Add agent keys…**. Pick the keys, and AgentKernel routes them
+  through the secret proxy (the sandbox only sees the `ak-proxy-managed`
+  placeholder in the same env var), restarts the sandbox so the proxy starts
+  (like Stop then Start), and opens it in Rex. Keys and the agents that use
+  them, from [Agents](../agents/index.md):
+
+  | Vault key (env var) | Sent to | Agents |
+  |---|---|---|
+  | `ANTHROPIC_API_KEY` | `api.anthropic.com` (`x-api-key`) | Claude Code, Amp, Pi, OpenCode, Hermes |
+  | `OPENAI_API_KEY` | `api.openai.com` | Codex, Pi, OpenCode, Hermes, Symphony |
+  | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `generativelanguage.googleapis.com` (`x-goog-api-key`) | Gemini CLI, Antigravity CLI, Pi, OpenCode |
+  | `COPILOT_GITHUB_TOKEN` or `GITHUB_TOKEN` | `api.github.com`, `api.githubcopilot.com` and its plan hosts | Copilot CLI |
+  | `OPENROUTER_API_KEY` | `openrouter.ai` | Hermes, OpenCode |
+
+  A GitHub token is sent on every request to `api.github.com` from the
+  sandbox, so store a Copilot-only fine-grained token as
+  `COPILOT_GITHUB_TOKEN` if `GITHUB_TOKEN` can do more than you want there.
+- Agents then start signed in. Claude Code and Codex keep sign-in state in
+  files, so for the `sandbox` user Open in Rex marks Claude Code's onboarding
+  done and pre-approves the placeholder in `~/.claude.json`, and writes
+  `~/.codex/auth.json` in API-key mode when it doesn't exist. The other
+  agents read the key from its env var.
 - Signs a 24-hour client certificate and writes the alias
   `ak-<sandbox>` to `~/.agentkernel/ssh/rex/<sandbox>.conf`, with the
   sandbox's host key pinned. The first time, it adds

@@ -5510,7 +5510,21 @@ async fn handle_open_in_rex(
             .is_some_and(|query| query.split('&').any(|pair| pair == flag))
     };
     let install_rex = query_flag("install_rex=1");
-    let add_claude_key = query_flag("add_claude_key=1");
+    // add_agent_keys=all|<provider ids, comma separated>. add_claude_key=1
+    // is the v0.21.7 request for the Anthropic key alone.
+    let mut add_agent_keys: Vec<&'static str> = req
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("add_agent_keys="))
+        .flat_map(|v| {
+            crate::rex_open::requested_providers(&v.replace("%2C", ",").replace("%2c", ","))
+        })
+        .collect();
+    if query_flag("add_claude_key=1") && !add_agent_keys.contains(&crate::rex_open::ANTHROPIC) {
+        add_agent_keys.push(crate::rex_open::ANTHROPIC);
+    }
 
     #[cfg(feature = "enterprise")]
     let identity = extract_identity(&req, &state).await;
@@ -5545,7 +5559,10 @@ async fn handle_open_in_rex(
         return response;
     }
 
-    match manager.open_in_rex(name, install_rex, add_claude_key).await {
+    match manager
+        .open_in_rex(name, install_rex, &add_agent_keys)
+        .await
+    {
         Ok(result) => json_response(StatusCode::OK, &ApiResponse::success(result)),
         Err(error) => json_response(
             StatusCode::CONFLICT,
