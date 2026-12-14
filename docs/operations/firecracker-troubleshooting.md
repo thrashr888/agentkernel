@@ -100,11 +100,13 @@ down is running a rootfs built before those fixes (early November 2026).
 
 Two setup behaviours kept such images alive longer than expected. Setup reused
 any existing `bin/agent` when building a rootfs, so a rebuild could bake in an
-old agent. And setup never rebuilds a rootfs that already exists, so an old
-`base.ext4` stays in place across upgrades. Setup now rebuilds the agent when
-the embedded guest sources changed, records what it baked into each rootfs in
-`images/rootfs/<runtime>.ext4.guest-sha256`, and prints a rebuild notice when
-an installed rootfs predates that record.
+old agent. And setup never rebuilt a rootfs that already existed, so an old
+`base.ext4` stayed in place across upgrades. Setup now stamps `bin/agent` and
+each rootfs with the guest agent revision (`<file>.agent-revision`), rebuilds
+the agent and any rootfs whose stamp is missing or different on
+`agentkernel setup -y`, and Firecracker start warns when the base rootfs is
+stale. A copy of an image made before the stamps existed carries no stamp, so
+check it with the commands below.
 
 Diagnose a rootfs image without booting or mounting it (`debugfs` from
 e2fsprogs reads the file as an unprivileged user):
