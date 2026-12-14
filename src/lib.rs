@@ -21,6 +21,7 @@ pub mod durable_storage;
 pub mod firecracker_client;
 pub mod full_state;
 mod git_worktree;
+pub mod guest_agent_stamp;
 pub mod hyperlight_backend;
 pub mod interactive_permissions;
 pub mod languages;
