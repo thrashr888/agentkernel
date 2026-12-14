@@ -83,6 +83,55 @@ that existed before the fix should still be listed.
   unit) so it survives reboots. `nohup` survives a disconnect, not a reboot,
   so without a service this failure can recur silently.
 
+## Guest cannot reach 127.0.0.1
+
+Symptom: inside a Firecracker guest, `ping -c 1 127.0.0.1` fails with
+`sendto: Network unreachable`, and `ip -o link show lo` prints `<LOOPBACK>`
+without `UP`. The native KVM smoke gate reports this from its
+`ip -o link show lo && ping -c 1 -W 1 127.0.0.1` check. The VM boots, exec
+works and snapshots work; only loopback is missing.
+
+This is not a TAP, bridge or host routing problem. The guest kernel leaves `lo`
+down, and the rootfs is responsible for raising it. Current images do so twice:
+`/init` runs `ip link set lo up` (busybox) before starting the agent, and the
+guest agent sets `IFF_UP` on `lo` itself at startup, so even an image without
+`ip` or `ifconfig` gets 127.0.0.1 (#215). A guest that still boots with `lo`
+down is running a rootfs built before those fixes (early November 2026).
+
+Two setup behaviours kept such images alive longer than expected. Setup reused
+any existing `bin/agent` when building a rootfs, so a rebuild could bake in an
+old agent. And setup never rebuilds a rootfs that already exists, so an old
+`base.ext4` stays in place across upgrades. Setup now rebuilds the agent when
+the embedded guest sources changed, records what it baked into each rootfs in
+`images/rootfs/<runtime>.ext4.guest-sha256`, and prints a rebuild notice when
+an installed rootfs predates that record.
+
+Diagnose a rootfs image without booting or mounting it (`debugfs` from
+e2fsprogs reads the file as an unprivileged user):
+
+```
+debugfs -R 'cat /init' base.ext4 2>/dev/null | grep -n 'lo up'
+debugfs -R 'dump /usr/bin/agent /tmp/guest-agent' base.ext4 2>/dev/null
+strings /tmp/guest-agent | grep -c 'Loopback interface lo was down'
+```
+
+A current image prints the `ip link set lo up` line and a count of 1. An old
+image prints nothing and 0.
+
+Fix: rebuild the rootfs with the current binary and install the new image
+wherever the old one lived.
+
+```
+agentkernel setup -y --runtimes base
+ls -l ~/.local/share/agentkernel/images/rootfs/base.ext4*
+```
+
+`--runtimes` skips the "already set up" short-circuit and rebuilds the named
+runtimes, rebuilding the guest agent first when it is stale. If a copy of the
+image lives elsewhere (for example a CI runner's asset directory), replace that
+copy too and record its new sha256. Then run the smoke gate again; the
+loopback check should pass before the snapshot and clone legs run.
+
 ## Read-only root filesystem
 
 Fresh Firecracker starts honor `SandboxConfig.read_only` in both the guest's

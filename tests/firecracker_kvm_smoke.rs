@@ -404,7 +404,9 @@ async fn manager_lifecycle_and_corrupt_recovery() -> Result<()> {
         .await?;
     assert!(
         network.contains("LOOPBACK"),
-        "guest network check: {network}"
+        "guest network check (lo stays down when the rootfs predates the loopback \
+         fixes in /init and the guest agent; rebuild base.ext4 with \
+         `agentkernel setup -y --runtimes base`): {network}"
     );
     manager
         .write_file("manager-source", "/tmp/native-marker", b"manager-state")
@@ -623,7 +625,15 @@ async fn direct_backend_lifecycle(kernel: PathBuf, rootfs: PathBuf) -> Result<()
     let network = source
         .exec(&["sh", "-c", "ip -o link show lo && ping -c 1 -W 1 127.0.0.1"])
         .await?;
-    assert_eq!(network.exit_code, 0, "{}", network.stderr);
+    // "sendto: Network unreachable" for 127.0.0.1 means `lo` is still DOWN:
+    // the rootfs predates the loopback fixes in /init and the guest agent,
+    // not a TAP or host routing problem.
+    assert_eq!(
+        network.exit_code, 0,
+        "guest loopback check failed (rebuild base.ext4 with `agentkernel setup -y \
+         --runtimes base` if lo shows no UP flag): stdout={:?} stderr={:?}",
+        network.stdout, network.stderr
+    );
     assert!(network.stdout.contains("LOOPBACK"));
     source
         .write_file("/tmp/direct-marker", b"direct-state")

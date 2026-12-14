@@ -551,6 +551,7 @@ pub async fn run_setup(non_interactive: bool, runtimes: Option<Vec<String>>) -> 
 
     if status.is_ready() && non_interactive && runtimes.is_none() {
         println!("\nAgentkernel is already set up and ready to use!");
+        warn_about_stale_rootfs(&default_data_dir());
         offer_plugin_install(non_interactive)?;
         return Ok(());
     }
@@ -625,6 +626,7 @@ pub async fn run_setup(non_interactive: bool, runtimes: Option<Vec<String>>) -> 
         && runtimes_to_install.is_empty()
     {
         println!("Agentkernel is already set up and ready to use!\n");
+        warn_about_stale_rootfs(&data_dir);
     } else {
         // Create directories
         std::fs::create_dir_all(data_dir.join("images/kernel"))?;
@@ -833,20 +835,102 @@ COPY --from=builder /agent /agent
 CMD ["/agent"]
 "#;
 
+/// Embedded guest-agent sources in the layout the Docker build expects.
+const GUEST_AGENT_SOURCES: [(&str, &str); 5] = [
+    ("Cargo.toml", GUEST_AGENT_CARGO_SOURCE),
+    ("src/main.rs", GUEST_AGENT_MAIN_SOURCE),
+    ("src/pty.rs", GUEST_AGENT_PTY_SOURCE),
+    (
+        "src/docker_rex_gate/main.rs",
+        GUEST_AGENT_REX_GATE_MAIN_SOURCE,
+    ),
+    (
+        "src/docker_rex_gate/supervisor.rs",
+        GUEST_AGENT_REX_GATE_SUPERVISOR_SOURCE,
+    ),
+];
+
+/// Sidecar next to `bin/agent` recording which embedded sources built it.
+const GUEST_AGENT_DIGEST_FILE: &str = "agent.source-sha256";
+
+/// SHA-256 over the embedded guest-agent sources.
+///
+/// `agentkernel setup` used to reuse any existing `bin/agent` forever, so a
+/// rootfs rebuilt by a newer binary could still ship an agent from an older
+/// one (for example without the loopback bring-up from #215, leaving
+/// 127.0.0.1 unreachable in the guest). A change in this digest forces a
+/// rebuild.
+fn embedded_guest_agent_source_digest() -> String {
+    let mut hasher = Sha256::new();
+    for (relative_path, contents) in GUEST_AGENT_SOURCES {
+        hasher.update(relative_path.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(contents.as_bytes());
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// True when `bin/agent` exists and was built from the embedded sources this
+/// binary carries. A missing sidecar means an agent of unknown origin, which
+/// counts as stale.
+fn guest_agent_is_current(data_dir: &Path) -> bool {
+    let bin_dir = data_dir.join("bin");
+    if !bin_dir.join("agent").is_file() {
+        return false;
+    }
+    std::fs::read_to_string(bin_dir.join(GUEST_AGENT_DIGEST_FILE))
+        .map(|recorded| recorded.trim() == embedded_guest_agent_source_digest())
+        .unwrap_or(false)
+}
+
+/// Digest of everything setup bakes into a `runtime` rootfs from this
+/// binary: the guest-agent sources and the init script.
+fn guest_payload_digest(runtime: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(embedded_guest_agent_source_digest().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(guest_init_script(runtime).as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Sidecar next to `images/rootfs/<runtime>.ext4` recording its payload digest.
+fn rootfs_payload_digest_path(data_dir: &Path, runtime: &str) -> PathBuf {
+    data_dir.join(format!("images/rootfs/{runtime}.ext4.guest-sha256"))
+}
+
+/// Installed runtimes whose rootfs was built by an older binary, or before
+/// payload digests were recorded. Setup does not rebuild them on its own, but
+/// it says so, because a stale rootfs boots with stale guest behaviour.
+fn stale_rootfs_runtimes(data_dir: &Path) -> Vec<&'static str> {
+    RUNTIMES
+        .iter()
+        .map(|(runtime, _)| *runtime)
+        .filter(|runtime| {
+            let rootfs = data_dir.join(format!("images/rootfs/{runtime}.ext4"));
+            rootfs.is_file()
+                && std::fs::read_to_string(rootfs_payload_digest_path(data_dir, runtime))
+                    .map(|recorded| recorded.trim() != guest_payload_digest(runtime))
+                    .unwrap_or(true)
+        })
+        .collect()
+}
+
+fn warn_about_stale_rootfs(data_dir: &Path) {
+    let stale = stale_rootfs_runtimes(data_dir);
+    if stale.is_empty() {
+        return;
+    }
+    println!(
+        "\nNote: these rootfs images were built with older guest code: {}",
+        stale.join(", ")
+    );
+    println!("  Rebuild them so guests get the current init script and agent:");
+    println!("  agentkernel setup -y --runtimes {}", stale.join(","));
+}
+
 fn write_guest_agent_build_context(build_dir: &Path) -> Result<()> {
-    for (relative_path, contents) in [
-        ("Cargo.toml", GUEST_AGENT_CARGO_SOURCE),
-        ("src/main.rs", GUEST_AGENT_MAIN_SOURCE),
-        ("src/pty.rs", GUEST_AGENT_PTY_SOURCE),
-        (
-            "src/docker_rex_gate/main.rs",
-            GUEST_AGENT_REX_GATE_MAIN_SOURCE,
-        ),
-        (
-            "src/docker_rex_gate/supervisor.rs",
-            GUEST_AGENT_REX_GATE_SUPERVISOR_SOURCE,
-        ),
-    ] {
+    for (relative_path, contents) in GUEST_AGENT_SOURCES {
         let path = build_dir.join(relative_path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -952,6 +1036,12 @@ async fn build_guest_agent(data_dir: &Path) -> Result<()> {
         );
     }
 
+    std::fs::write(
+        bin_dir.join(GUEST_AGENT_DIGEST_FILE),
+        format!("{}\n", embedded_guest_agent_source_digest()),
+    )
+    .context("Failed to record the guest agent source digest")?;
+
     println!(
         "Guest agent built: {} ({} bytes)",
         agent_path.display(),
@@ -1017,9 +1107,10 @@ async fn build_rootfs(data_dir: &Path, runtime: &str) -> Result<()> {
     let rootfs_dir = data_dir.join("images/rootfs");
     std::fs::create_dir_all(&rootfs_dir)?;
 
-    // First, build the guest agent if not already built
-    let agent_bin = data_dir.join("bin/agent");
-    if !agent_bin.exists() {
+    // Build the guest agent when it is missing or was built from older
+    // embedded sources. Reusing a stale agent is how a freshly built rootfs
+    // ends up without fixes this binary already carries.
+    if !guest_agent_is_current(data_dir) {
         println!("Building guest agent...");
         build_guest_agent(data_dir).await?;
     }
@@ -1260,6 +1351,12 @@ ls -lh "$ROOTFS_IMG"
             }
         }
     }
+
+    std::fs::write(
+        rootfs_payload_digest_path(data_dir, runtime),
+        format!("{}\n", guest_payload_digest(runtime)),
+    )
+    .context("Failed to record the rootfs guest payload digest")?;
 
     println!(
         "Rootfs installed to: {}/{}.ext4",
@@ -1596,6 +1693,78 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn guest_agent_digest_tracks_every_embedded_source() {
+        let digest = embedded_guest_agent_source_digest();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, embedded_guest_agent_source_digest());
+        let mut hasher = Sha256::new();
+        for (relative_path, contents) in GUEST_AGENT_SOURCES {
+            hasher.update(relative_path.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(contents.as_bytes());
+            hasher.update([0u8]);
+        }
+        assert_eq!(digest, hex::encode(hasher.finalize()));
+        assert_eq!(GUEST_AGENT_SOURCES.len(), 5);
+    }
+
+    #[test]
+    fn guest_agent_without_matching_digest_is_stale() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let bin_dir = data_dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        assert!(!guest_agent_is_current(data_dir.path()), "no agent at all");
+
+        std::fs::write(bin_dir.join("agent"), b"\x7fELF").unwrap();
+        assert!(
+            !guest_agent_is_current(data_dir.path()),
+            "an agent with no recorded digest must be rebuilt"
+        );
+
+        std::fs::write(bin_dir.join(GUEST_AGENT_DIGEST_FILE), "0".repeat(64)).unwrap();
+        assert!(
+            !guest_agent_is_current(data_dir.path()),
+            "an agent built from other sources must be rebuilt"
+        );
+
+        std::fs::write(
+            bin_dir.join(GUEST_AGENT_DIGEST_FILE),
+            format!("{}\n", embedded_guest_agent_source_digest()),
+        )
+        .unwrap();
+        assert!(guest_agent_is_current(data_dir.path()));
+    }
+
+    #[test]
+    fn rootfs_without_matching_payload_digest_is_reported_stale() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let rootfs_dir = data_dir.path().join("images/rootfs");
+        std::fs::create_dir_all(&rootfs_dir).unwrap();
+        assert!(stale_rootfs_runtimes(data_dir.path()).is_empty());
+
+        std::fs::write(rootfs_dir.join("base.ext4"), b"ext4").unwrap();
+        std::fs::write(rootfs_dir.join("python.ext4"), b"ext4").unwrap();
+        assert_eq!(
+            stale_rootfs_runtimes(data_dir.path()),
+            vec!["base", "python"]
+        );
+
+        std::fs::write(
+            rootfs_payload_digest_path(data_dir.path(), "base"),
+            format!("{}\n", guest_payload_digest("base")),
+        )
+        .unwrap();
+        assert_eq!(stale_rootfs_runtimes(data_dir.path()), vec!["python"]);
+
+        // The payload digest covers the init script, so runtimes with
+        // different init scripts never share one.
+        assert_ne!(
+            guest_payload_digest("base"),
+            guest_payload_digest("k8s-node")
+        );
+    }
 
     #[test]
     fn guest_init_scripts_bring_up_loopback_before_agent() {
