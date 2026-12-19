@@ -6614,18 +6614,33 @@ fn sandbox_backend(manager: &VmManager, name: &str) -> crate::backend::BackendTy
 }
 
 fn sandbox_uses_authoritative_server(manager: &VmManager, name: &str) -> bool {
-    manager.exists(name)
-        && sandbox_backend(manager, name) == crate::backend::BackendType::Firecracker
+    manager.get_state(name).is_some_and(|state| {
+        sandbox_backend(manager, name) == crate::backend::BackendType::Firecracker
+            || state.proxy_port.is_some()
+            || !state.secret_bindings.is_empty()
+    })
 }
 
 pub(crate) async fn remove_sandbox_via_authoritative_manager(
     manager: &mut VmManager,
     name: &str,
 ) -> Result<()> {
+    remove_sandbox_with_server_port(manager, name, local_api_port()).await
+}
+
+async fn remove_sandbox_with_server_port(
+    manager: &mut VmManager,
+    name: &str,
+    port: u16,
+) -> Result<()> {
     let local_exists = manager.exists(name);
-    let local_firecracker = sandbox_uses_authoritative_server(manager, name);
-    let port = local_api_port();
-    if (!local_exists || local_firecracker) && try_server_health("127.0.0.1", port).await {
+    let server_managed = sandbox_uses_authoritative_server(manager, name);
+    let known_proxy = manager
+        .get_state(name)
+        .is_some_and(|state| state.proxy_port.is_some());
+    // A secret proxy and its sandbox generation may be owned by serve even
+    // for Docker. Removing only the local state leaves that generation cached.
+    if (!local_exists || server_managed) && try_server_health("127.0.0.1", port).await {
         match delegate_remove_to_server("127.0.0.1", port, name).await {
             Ok(()) => return Ok(()),
             Err(error)
@@ -6635,7 +6650,7 @@ pub(crate) async fn remove_sandbox_via_authoritative_manager(
                 let local_is_unowned = manager.get_state(name).is_some_and(|state| {
                     state.owner_user_id.is_none() && state.owner_org_id.is_none()
                 });
-                if !local_exists || (local_firecracker && local_is_unowned) {
+                if !local_exists || (server_managed && local_is_unowned && !known_proxy) {
                     return manager.remove(name).await.map(|_| ());
                 }
                 return Err(error);
@@ -6643,8 +6658,13 @@ pub(crate) async fn remove_sandbox_via_authoritative_manager(
             Err(error) => return Err(error),
         }
     }
-    if local_firecracker {
+    if sandbox_backend(manager, name) == crate::backend::BackendType::Firecracker && local_exists {
         return Err(firecracker_server_required("remove", port));
+    }
+    if known_proxy {
+        bail!(
+            "Sandbox '{name}' has a managed secret proxy; start its AgentKernel server before removing it"
+        );
     }
     manager.remove(name).await.map(|_| ())
 }
@@ -7254,6 +7274,134 @@ mod tests {
         manager.insert_state_for_tests(sandbox);
 
         assert!(sandbox_uses_authoritative_server(&manager, "server-owned"));
+    }
+
+    #[test]
+    fn proxy_sandbox_removal_routes_to_authoritative_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = crate::vmm::VmManager::for_tests(dir.path()).unwrap();
+        for (name, binding, port, expected) in [
+            ("ordinary", vec![], None, false),
+            ("configured", vec!["DUMMY:example.test"], None, true),
+            ("active-proxy", vec![], Some(39123_u16), true),
+        ] {
+            let sandbox = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "uuid": format!("{name}-uuid"),
+                "image": "alpine:3.24",
+                "vcpus": 1,
+                "memory_mb": 512,
+                "vsock_cid": 3,
+                "created_at": "2026-01-01T00:00:00Z",
+                "backend": "Docker",
+                "secret_bindings": binding,
+                "proxy_port": port
+            }))
+            .unwrap();
+            manager.insert_state_for_tests(sandbox);
+            assert_eq!(sandbox_uses_authoritative_server(&manager, name), expected);
+        }
+        assert!(!sandbox_uses_authoritative_server(&manager, "missing"));
+    }
+
+    #[tokio::test]
+    async fn proxy_sandbox_cli_remove_calls_daemon_delete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(
+            std::env::var_os("AGENTKERNEL_CONTROL_SOCKET").is_none_or(|value| value.is_empty()),
+            "unset AGENTKERNEL_CONTROL_SOCKET for this loopback fixture"
+        );
+        assert!(
+            std::env::var_os("AGENTKERNEL_API_KEY").is_none_or(|value| value.is_empty()),
+            "unset AGENTKERNEL_API_KEY for this loopback fixture"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = crate::vmm::VmManager::for_tests(dir.path()).unwrap();
+        manager.insert_state_for_tests(
+            serde_json::from_value(serde_json::json!({
+                "name": "configured",
+                "uuid": "configured-uuid",
+                "image": "alpine:3.24",
+                "vcpus": 1,
+                "memory_mb": 512,
+                "vsock_cid": 3,
+                "created_at": "2026-01-01T00:00:00Z",
+                "backend": "Docker",
+                "secret_bindings": ["DUMMY:example.test"]
+            }))
+            .unwrap(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (expected, body) in [
+                ("GET /health ", "ok"),
+                ("DELETE /sandboxes/configured ", r#"{"success":true}"#),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let n = stream.read(&mut request).await.unwrap();
+                let request = std::str::from_utf8(&request[..n]).unwrap();
+                assert!(
+                    request
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.starts_with(expected)),
+                    "unexpected mock daemon request"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::remove_sandbox_with_server_port(&mut manager, "configured", port),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        assert!(
+            manager.exists("configured"),
+            "caller did not remove local state itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_sandbox_remove_with_unavailable_daemon_keeps_state() {
+        assert!(
+            std::env::var_os("AGENTKERNEL_CONTROL_SOCKET").is_none_or(|value| value.is_empty()),
+            "unset AGENTKERNEL_CONTROL_SOCKET for this loopback fixture"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = crate::vmm::VmManager::for_tests(dir.path()).unwrap();
+        manager.insert_state_for_tests(
+            serde_json::from_value(serde_json::json!({
+                "name": "known-proxy",
+                "uuid": "known-proxy-uuid",
+                "image": "alpine:3.24",
+                "vcpus": 1,
+                "memory_mb": 512,
+                "vsock_cid": 3,
+                "created_at": "2026-01-01T00:00:00Z",
+                "backend": "Docker",
+                "proxy_port": 39123
+            }))
+            .unwrap(),
+        );
+
+        let failure = super::remove_sandbox_with_server_port(&mut manager, "known-proxy", 0)
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("start its AgentKernel server"));
+        assert!(manager.exists("known-proxy"));
     }
 
     #[test]
