@@ -549,7 +549,18 @@ pub async fn run_setup(non_interactive: bool, runtimes: Option<Vec<String>>) -> 
     let status = check_installation();
     status.print();
 
-    if status.is_ready() && non_interactive && runtimes.is_none() {
+    // A rootfs built by an older release can carry an older guest agent that
+    // the host can no longer talk to. Rebuild those, even when everything
+    // else is installed.
+    let stale_runtimes = stale_rootfs_runtimes(&default_data_dir());
+    if !stale_runtimes.is_empty() {
+        println!(
+            "\nThese rootfs images have an older guest agent and will be rebuilt: {}",
+            stale_runtimes.join(", ")
+        );
+    }
+
+    if status.is_ready() && non_interactive && runtimes.is_none() && stale_runtimes.is_empty() {
         println!("\nAgentkernel is already set up and ready to use!");
         offer_plugin_install(non_interactive)?;
         return Ok(());
@@ -577,6 +588,7 @@ pub async fn run_setup(non_interactive: bool, runtimes: Option<Vec<String>>) -> 
         cloud_hypervisor_supported && !status.cloud_hypervisor_installed;
     let mut runtimes_to_install: Vec<String> = Vec::new();
 
+    let explicit_runtimes = runtimes.is_some();
     if let Some(r) = runtimes {
         runtimes_to_install = r;
     } else if non_interactive {
@@ -614,6 +626,14 @@ pub async fn run_setup(non_interactive: bool, runtimes: Option<Vec<String>>) -> 
             let rootfs_path = data_dir.join(format!("images/rootfs/{}.ext4", runtime));
             if !rootfs_path.exists() {
                 runtimes_to_install.push(runtime.to_string());
+            }
+        }
+    }
+
+    if !explicit_runtimes {
+        for runtime in &stale_runtimes {
+            if !runtimes_to_install.contains(runtime) {
+                runtimes_to_install.push(runtime.clone());
             }
         }
     }
@@ -819,6 +839,18 @@ const GUEST_AGENT_REX_GATE_MAIN_SOURCE: &str = include_str!("embedded/docker_rex
 const GUEST_AGENT_REX_GATE_SUPERVISOR_SOURCE: &str =
     include_str!("embedded/docker_rex_gate/supervisor.rs");
 
+pub fn stale_rootfs_runtimes(data_dir: &Path) -> Vec<String> {
+    RUNTIMES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| {
+            let rootfs = data_dir.join(format!("images/rootfs/{}.ext4", name));
+            rootfs.exists() && !crate::guest_agent_stamp::has_current_agent_revision(&rootfs)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 // Keep the build image at least as new as the declared guest MSRV.
 const GUEST_AGENT_DOCKERFILE: &str = r#"
 FROM rust:1.89-alpine AS builder
@@ -1019,9 +1051,10 @@ async fn build_rootfs(data_dir: &Path, runtime: &str) -> Result<()> {
 
     // First, build the guest agent if not already built
     let agent_bin = data_dir.join("bin/agent");
-    if !agent_bin.exists() {
+    if !agent_bin.exists() || !crate::guest_agent_stamp::has_current_agent_revision(&agent_bin) {
         println!("Building guest agent...");
         build_guest_agent(data_dir).await?;
+        crate::guest_agent_stamp::write_agent_revision_stamp(&agent_bin)?;
     }
 
     // Size based on runtime
@@ -1260,6 +1293,8 @@ ls -lh "$ROOTFS_IMG"
             }
         }
     }
+
+    crate::guest_agent_stamp::write_agent_revision_stamp(&rootfs_path)?;
 
     println!(
         "Rootfs installed to: {}/{}.ext4",

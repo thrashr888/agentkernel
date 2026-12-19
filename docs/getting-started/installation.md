@@ -68,6 +68,8 @@ sudo usermod -aG kvm $USER
 ls -la /dev/kvm
 ```
 
+`agentkernel setup` builds the guest agent into each rootfs image. After you upgrade AgentKernel, run `agentkernel setup -y` again. It rebuilds any rootfs whose guest agent is older than the installed release. A rootfs with an older guest agent can make `start` fail with `Read timeout: deadline has elapsed`, and start prints a warning when it finds one.
+
 ### macOS (Docker Desktop)
 
 Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and ensure it's running.

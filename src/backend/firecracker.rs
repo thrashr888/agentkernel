@@ -947,6 +947,7 @@ impl Sandbox for FirecrackerSandbox {
                 Some(path) => path,
                 None => Self::find_rootfs(&config.image)?,
             };
+            warn_if_stale_guest_agent(&base_rootfs);
             store
                 .prepare(&base_rootfs)
                 .with_context(|| format!("failed to prepare writable rootfs for {}", self.name))?
@@ -1462,7 +1463,10 @@ impl Sandbox for FirecrackerSandbox {
 
     async fn write_file_unchecked(&mut self, path: &str, content: &[u8]) -> anyhow::Result<()> {
         let client = VsockClient::for_firecracker(&self.vsock_path);
-        client.write_file(path, content).await
+        client
+            .write_file(path, content)
+            .await
+            .map_err(|error| explain_guest_timeout(error, "write", path))
     }
 
     async fn read_file_unchecked(&mut self, path: &str) -> anyhow::Result<Vec<u8>> {
@@ -1477,8 +1481,47 @@ impl Sandbox for FirecrackerSandbox {
 
     async fn mkdir_unchecked(&mut self, path: &str, recursive: bool) -> anyhow::Result<()> {
         let client = VsockClient::for_firecracker(&self.vsock_path);
-        client.mkdir(path, recursive).await
+        client
+            .mkdir(path, recursive)
+            .await
+            .map_err(|error| explain_guest_timeout(error, "create directory", path))
     }
+}
+
+/// Print a warning when a base rootfs was not built with this release's
+/// guest agent. Durable lineages are skipped: they were checked when first
+/// prepared.
+fn warn_if_stale_guest_agent(rootfs: &Path) {
+    if crate::guest_agent_stamp::has_current_agent_revision(rootfs) {
+        return;
+    }
+    let recorded = crate::guest_agent_stamp::recorded_agent_revision(rootfs);
+    eprintln!(
+        "[firecracker] warning: {} was built with {} guest agent (this release expects {}). \
+         If start fails with a read timeout, run `agentkernel setup -y` to rebuild it.",
+        rootfs.display(),
+        match recorded.as_deref() {
+            Some(revision) => format!("an older ({revision})"),
+            None => "an unknown (unstamped)".to_string(),
+        },
+        crate::guest_agent_stamp::guest_agent_revision()
+    );
+}
+
+/// Turn a bare vsock read timeout into an error that names the guest
+/// operation and the usual cause, an older guest agent in the rootfs.
+fn explain_guest_timeout(error: anyhow::Error, action: &str, path: &str) -> anyhow::Error {
+    let timed_out = error
+        .chain()
+        .any(|cause| cause.to_string().contains("Read timeout"));
+    if !timed_out {
+        return error;
+    }
+    error.context(format!(
+        "guest agent did not answer the request to {action} {path}. The rootfs may carry an \
+         older guest agent that drops requests it does not understand; run \
+         `agentkernel setup -y` to rebuild the rootfs images"
+    ))
 }
 
 impl Drop for FirecrackerSandbox {
