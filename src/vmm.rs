@@ -3493,15 +3493,7 @@ impl VmManager {
                 // This works across distros (Debian: /etc/ssl/certs/ca-certificates.crt,
                 // Alpine: /etc/ssl/certs/ca-certificates.crt, RHEL: /etc/pki/tls/certs/ca-bundle.crt).
                 // Fallback: if no system bundle exists, use only our CA cert.
-                let _ = sandbox
-                    .exec(&[
-                        "sh",
-                        "-c",
-                        "{ cat /etc/ssl/certs/ca-certificates.crt /usr/local/share/ca-certificates/agentkernel-proxy.crt > /etc/ssl/certs/agentkernel-combined.crt && [ -s /etc/ssl/certs/agentkernel-combined.crt ]; } 2>/dev/null || \
-                         { cat /etc/pki/tls/certs/ca-bundle.crt /usr/local/share/ca-certificates/agentkernel-proxy.crt > /etc/ssl/certs/agentkernel-combined.crt && [ -s /etc/ssl/certs/agentkernel-combined.crt ]; } 2>/dev/null || \
-                         cp /usr/local/share/ca-certificates/agentkernel-proxy.crt /etc/ssl/certs/agentkernel-combined.crt",
-                    ])
-                    .await;
+                let _ = sandbox.exec(&["sh", "-c", BUILD_PROXY_CA_BUNDLE]).await;
 
                 // Also run update-ca-certificates for tools that use system store directly
                 let _ = sandbox
@@ -6715,6 +6707,24 @@ pub async fn local_container_running(backend: BackendType, name: &str) -> bool {
     matches!(out, Ok(Ok(o)) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
 }
 
+// The caller installed the proxy CA already. The optional path prefix
+// lets the test use this exact command against a temporary guest filesystem.
+const BUILD_PROXY_CA_BUNDLE: &str = r#"
+root="${1-}"
+certs="$root/etc/ssl/certs"
+proxy="$root/usr/local/share/ca-certificates/agentkernel-proxy.crt"
+out="$certs/agentkernel-combined.crt"
+mkdir -p "$certs" && {
+    if [ -s "$certs/ca-certificates.crt" ]; then
+        cat "$certs/ca-certificates.crt" "$proxy" > "$out"
+    elif [ -s "$root/etc/pki/tls/certs/ca-bundle.crt" ]; then
+        cat "$root/etc/pki/tls/certs/ca-bundle.crt" "$proxy" > "$out"
+    else
+        cp "$proxy" "$out"
+    fi
+} && [ -s "$out" ]
+"#;
+
 /// Write the proxy CA into a running container and rebuild the combined
 /// bundle, the same files the start path writes.
 async fn install_proxy_ca_in_container(
@@ -6723,12 +6733,12 @@ async fn install_proxy_ca_in_container(
     ca_pem: &str,
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
-    let script = "mkdir -p /usr/local/share/ca-certificates /etc/ssl/certs && \
-        cat > /usr/local/share/ca-certificates/agentkernel-proxy.crt && \
-        { { cat /etc/ssl/certs/ca-certificates.crt /usr/local/share/ca-certificates/agentkernel-proxy.crt > /etc/ssl/certs/agentkernel-combined.crt && [ -s /etc/ssl/certs/agentkernel-combined.crt ]; } 2>/dev/null || \
-          { cat /etc/pki/tls/certs/ca-bundle.crt /usr/local/share/ca-certificates/agentkernel-proxy.crt > /etc/ssl/certs/agentkernel-combined.crt && [ -s /etc/ssl/certs/agentkernel-combined.crt ]; } 2>/dev/null || \
-          cp /usr/local/share/ca-certificates/agentkernel-proxy.crt /etc/ssl/certs/agentkernel-combined.crt; } && \
-        { update-ca-certificates 2>/dev/null || update-ca-trust 2>/dev/null || true; }";
+    let script = format!(
+        "mkdir -p /usr/local/share/ca-certificates && \
+         cat > /usr/local/share/ca-certificates/agentkernel-proxy.crt && \
+         {{ {BUILD_PROXY_CA_BUNDLE} }} && \
+         {{ update-ca-certificates 2>/dev/null || update-ca-trust 2>/dev/null || true; }}"
+    );
     let mut child = tokio::process::Command::new(container_cli(backend))
         .args([
             "exec",
@@ -6738,7 +6748,7 @@ async fn install_proxy_ca_in_container(
             &format!("agentkernel-{}", name),
             "sh",
             "-c",
-            script,
+            &script,
         ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -6860,6 +6870,29 @@ fn default_proxy_listen_addr(backend: BackendType, is_macos: bool) -> std::net::
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn builds_proxy_ca_bundle_without_an_existing_system_cert_directory() {
+        let guest = tempfile::tempdir().unwrap();
+        let proxy = guest.path().join("usr/local/share/ca-certificates");
+        std::fs::create_dir_all(&proxy).unwrap();
+        std::fs::write(proxy.join("agentkernel-proxy.crt"), "proxy CA\n").unwrap();
+        let certs = guest.path().join("etc/ssl/certs");
+        let build = || {
+            let status = std::process::Command::new("sh")
+                .args(["-c", super::BUILD_PROXY_CA_BUNDLE, "sh"])
+                .arg(guest.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::read_to_string(certs.join("agentkernel-combined.crt")).unwrap()
+        };
+        assert!(!certs.exists());
+        assert_eq!(build(), "proxy CA\n");
+        std::fs::write(certs.join("ca-certificates.crt"), "system CA\n").unwrap();
+        assert_eq!(build(), "system CA\nproxy CA\n");
+    }
+
     #[test]
     fn proxy_listen_addr_override() {
         use super::resolve_proxy_listen_addr as r;
