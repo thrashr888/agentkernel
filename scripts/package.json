@@ -19,6 +19,8 @@
     "@runloop/api-client": {
       "zod": "^4.6.6"
     },
-    "braces": "$braces"
+    "braces": "$braces",
+    "tar": "8.0.2",
+    "ws": "8.23.0"
   }
 }
