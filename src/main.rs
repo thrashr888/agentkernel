@@ -166,14 +166,13 @@ enum Commands {
         /// Enable SSH access to the sandbox
         #[arg(long)]
         ssh: bool,
-        /// Bind a secret to a host via proxy (KEY:host, KEY=value:host, KEY:host:header). Can be repeated.
+        /// Unsupported for run; use sandbox create --secret.
         #[arg(short = 'S', long = "secret")]
         secrets: Vec<String>,
-        /// Inject a secret as a file inside the sandbox (KEY from vault). Can be repeated.
+        /// Unsupported for run; use sandbox create --secret-file.
         #[arg(long = "secret-file")]
         secret_files: Vec<String>,
-        /// Use placeholder tokens instead of real secret values in file injection.
-        /// Real values are substituted by the proxy in outbound traffic only.
+        /// Unsupported for run; use sandbox create --placeholder-secrets.
         #[arg(long)]
         placeholder_secrets: bool,
         /// Write a verifiable execution receipt JSON to this path
@@ -2721,10 +2720,18 @@ memory_mb = 512
             publish,
             ssh: ssh_flag,
             receipt: receipt_path,
-            ..
+            secrets,
+            secret_files,
+            placeholder_secrets,
         } => {
             if command.is_empty() {
                 bail!("No command specified. Usage: agentkernel run [OPTIONS] <command...>");
+            }
+
+            if !secrets.is_empty() || !secret_files.is_empty() || placeholder_secrets {
+                bail!(
+                    "agentkernel run does not support --secret, --secret-file, or --placeholder-secrets; use agentkernel sandbox create with the required secret flags, then agentkernel exec"
+                );
             }
 
             let write_run_receipt = |path: &Path,
