@@ -6309,6 +6309,20 @@ impl VmManager {
             .get(name)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' not found", name))?;
+        // Reject unsupported setup before reading the vault, changing bindings, or
+        // installing anything in the sandbox.
+        let backend = state.backend.unwrap_or(self.backend);
+        if backend != BackendType::Docker
+            && !(cfg!(target_os = "macos") && backend == BackendType::Apple)
+        {
+            bail!(
+                "Open in Rex works with Docker and Apple sandboxes on macOS, not {} here.",
+                backend
+            );
+        }
+        if backend == BackendType::Docker && !state.ssh_enabled {
+            bail!("SSH is off for this Docker sandbox. Recreate the sandbox with SSH on.");
+        }
         // Per provider: the first of its vault keys that's set, and whether
         // the sandbox already routes a key to its hosts.
         let vault = SecretVault::new(SecretBackend::default());
@@ -6364,13 +6378,6 @@ impl VmManager {
         if !self.is_running(name) {
             bail!("Start the sandbox first. Open in Rex needs it running.");
         }
-        let backend = state.backend.unwrap_or(self.backend);
-        if !matches!(backend, BackendType::Docker | BackendType::Apple) {
-            bail!(
-                "Open in Rex works with Docker and Apple sandboxes for now, not {}.",
-                backend
-            );
-        }
 
         // Check for Rex before changing anything in the sandbox.
         if !self.has_rex(name).await? {
@@ -6382,12 +6389,6 @@ impl VmManager {
 
         let (host, port) = match backend {
             BackendType::Docker => {
-                if !state.ssh_enabled {
-                    bail!(
-                        "SSH is off for this Docker sandbox, and Docker can't add it to a running \
-                         container. Recreate the sandbox with SSH on."
-                    );
-                }
                 let snapshot = state.clone();
                 let url = tokio::task::spawn_blocking(move || {
                     crate::ssh::sandbox_ssh_url_for_state(&snapshot)
@@ -6931,6 +6932,30 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn rex_preflight_does_not_bind_keys_on_unsupported_sandboxes() {
+        for (backend, expected) in [
+            (BackendType::Podman, "not podman here"),
+            (BackendType::Firecracker, "not firecracker here"),
+            (BackendType::Docker, "SSH is off"),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let mut manager = new_test_manager(&temp);
+            let mut state = lifecycle_state("rex-preflight");
+            state.backend = Some(backend);
+            state.ssh_enabled = false;
+            let name = state.name.clone();
+            manager.insert_state_for_tests(state);
+
+            let error = manager
+                .open_in_rex(&name, true, &[crate::rex_open::ANTHROPIC])
+                .await
+                .expect_err("Rex must reject an invalid setup before binding keys");
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(manager.get_state(&name).unwrap().secret_bindings.is_empty());
+        }
+    }
 
     #[test]
     fn kubernetes_target_is_persisted_and_not_reloaded_from_changed_file() {
