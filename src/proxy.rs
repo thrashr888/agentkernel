@@ -174,6 +174,21 @@ pub struct ProxyConfig {
     pub llm_governance: Option<ModelGovernancePolicy>,
 }
 
+impl ProxyConfig {
+    /// Apply a sandbox's `[security.domains]` rules. Allowed domains join
+    /// the secret binding hosts; `allowlist_only = true` blocks every other
+    /// host. Without rules the proxy stays open, as before.
+    pub fn apply_domain_rules(&mut self, rules: &crate::config::DomainConfig) {
+        for host in &rules.allow {
+            if !self.allowed_hosts.contains(host) {
+                self.allowed_hosts.push(host.clone());
+            }
+        }
+        self.blocked_hosts.extend(rules.block.iter().cloned());
+        self.allowlist_only = rules.allowlist_only;
+    }
+}
+
 /// Handle to a running proxy instance.
 pub struct ProxyHandle {
     /// Actual address the proxy is listening on
@@ -448,6 +463,17 @@ fn llm_interception_enabled(configured: bool, governance: bool) -> bool {
     configured || governance
 }
 
+/// A 403 that tells the agent why, so it can change course.
+fn forbidden(reason: &str) -> Response<BoxBody> {
+    let mut resp = Response::new(full_body(format!("Forbidden: {}\n", reason)));
+    *resp.status_mut() = StatusCode::FORBIDDEN;
+    resp.headers_mut().insert(
+        "x-proxy-error",
+        hyper::header::HeaderValue::from_static("blocked-by-agentkernel"),
+    );
+    resp
+}
+
 fn empty_body() -> BoxBody {
     use http_body_util::Empty;
     Empty::new().map_err(|never| match never {}).boxed()
@@ -553,9 +579,10 @@ async fn handle_connect(
             "[proxy] BLOCKED CONNECT to {} (sandbox: {})",
             host, s.config.sandbox_name
         );
-        let mut resp = Response::new(full_body("Forbidden: host not in allowlist"));
-        *resp.status_mut() = StatusCode::FORBIDDEN;
-        return Ok(resp);
+        return Ok(forbidden(&format!(
+            "{} is not in this sandbox's allowed hosts",
+            host
+        )));
     }
 
     let has_secret = s.resolved_secrets.contains_key(&host_only);
@@ -570,7 +597,23 @@ async fn handle_connect(
     let registry = s.hook_registry.clone();
     let is_org_managed = s.org_managed_domains.contains(&host_only);
     let placeholder_map = s.placeholder_map.clone();
+    let allowed_hosts = s.config.allowed_hosts.clone();
     drop(s);
+
+    // Resolve once, refuse local and metadata addresses, and dial only the
+    // address that passed (see crate::egress).
+    let (dial_host, dial_port) = crate::egress::split_host_port(&host, 443);
+    let dial_addr =
+        match crate::egress::resolve_checked(&dial_host, dial_port, &allowed_hosts).await {
+            Ok(addr) => addr,
+            Err(refusal) => {
+                eprintln!(
+                    "[proxy] BLOCKED CONNECT to {} (sandbox: {}): {}",
+                    host, sandbox_name, refusal
+                );
+                return Ok(forbidden(&refusal.reason));
+            }
+        };
 
     // Dispatch OnRequest hook for CONNECT
     dispatch_hooks(
@@ -589,12 +632,6 @@ async fn handle_connect(
     )
     .await;
 
-    let addr = if host.contains(':') {
-        host.clone()
-    } else {
-        format!("{}:443", host)
-    };
-
     // MITM if we have a secret binding OR this is a known LLM host
     let needs_mitm = secret_info.is_some() || is_llm_host;
 
@@ -603,7 +640,7 @@ async fn handle_connect(
         tokio::task::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
-                    if let Ok(upstream) = TcpStream::connect(&addr).await {
+                    if let Ok(upstream) = TcpStream::connect(dial_addr).await {
                         let (mut cr, mut cw) = tokio::io::split(TokioIo::new(upgraded));
                         let (mut ur, mut uw) = tokio::io::split(upstream);
                         let _ = tokio::try_join!(
@@ -667,7 +704,7 @@ async fn handle_connect(
         // Bridge: read HTTP from client TLS, inject header, forward to upstream HTTPS
         if let Err(e) = mitm_bridge(
             client_tls,
-            &addr,
+            dial_addr,
             &host_only,
             &header_name,
             &header_value,
@@ -694,7 +731,7 @@ async fn handle_connect(
 #[allow(clippy::too_many_arguments)]
 async fn mitm_bridge(
     client_tls: tokio_rustls::server::TlsStream<TokioIo<hyper::upgrade::Upgraded>>,
-    upstream_addr: &str,
+    upstream_addr: SocketAddr,
     host: &str,
     header_name: &str,
     header_value: &str,
@@ -1034,9 +1071,10 @@ async fn handle_plain_http(
             req.uri(),
             s.config.sandbox_name
         );
-        let mut resp = Response::new(full_body("Forbidden: host not in allowlist"));
-        *resp.status_mut() = StatusCode::FORBIDDEN;
-        return Ok(resp);
+        return Ok(forbidden(&format!(
+            "{} is not in this sandbox's allowed hosts",
+            host
+        )));
     }
 
     // Inject secret header if we have a binding for this host
@@ -1072,7 +1110,30 @@ async fn handle_plain_http(
         };
     let llm_governance = s.config.llm_governance.clone();
     let is_org_managed_http = s.org_managed_domains.contains(&host);
+    let allowed_hosts = s.config.allowed_hosts.clone();
     drop(s);
+
+    // Resolve the host the request will be sent to once, refuse local and
+    // metadata addresses, and send it to the address that passed.
+    let Some(uri_host) = req.uri().host().map(str::to_string) else {
+        return Ok(forbidden("request has no absolute URI host"));
+    };
+    let uri_host = uri_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let uri_port = req.uri().port_u16().unwrap_or(80);
+    let dial_addr = match crate::egress::resolve_checked(&uri_host, uri_port, &allowed_hosts).await
+    {
+        Ok(addr) => addr,
+        Err(refusal) => {
+            eprintln!(
+                "[proxy] BLOCKED HTTP {} {} (sandbox: {}): {}",
+                method_str, url_str, sandbox_name, refusal
+            );
+            return Ok(forbidden(&refusal.reason));
+        }
+    };
 
     // Dispatch OnRequest hook
     let start = std::time::Instant::now();
@@ -1173,7 +1234,7 @@ async fn handle_plain_http(
     };
 
     // Forward the request to the upstream server
-    match forward_boxed_request(req).await {
+    match forward_boxed_request(req, dial_addr).await {
         Ok(resp) => {
             let latency = start.elapsed().as_millis() as u64;
             let status = resp.status().as_u16();
@@ -1272,13 +1333,12 @@ fn substitute_header_placeholders(
 
 /// Forward an HTTP request with a boxed body to the upstream server.
 /// Used when the request body has been buffered for placeholder substitution.
-async fn forward_boxed_request(req: Request<BoxBody>) -> Result<Response<BoxBody>> {
+/// `addr` is the address that passed the resolved-address check.
+async fn forward_boxed_request(
+    req: Request<BoxBody>,
+    addr: SocketAddr,
+) -> Result<Response<BoxBody>> {
     use http_body_util::BodyExt;
-
-    let uri = req.uri().clone();
-    let host = uri.host().context("No host in request URI")?;
-    let port = uri.port_u16().unwrap_or(80);
-    let addr = format!("{}:{}", host, port);
 
     let stream = TcpStream::connect(&addr)
         .await
@@ -1509,5 +1569,143 @@ mod tests {
         // Verify we can sign a host cert with the CA
         let tls_config = generate_host_tls_config("api.openai.com", &signer).unwrap();
         assert!(Arc::strong_count(&tls_config) == 1);
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn open_config() -> ProxyConfig {
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            bindings: vec![],
+            allowed_hosts: vec![],
+            blocked_hosts: vec![],
+            allowlist_only: false,
+            sandbox_name: "egress-test".to_string(),
+            hooks: vec![],
+            llm_intercept: false,
+            llm_domains: vec![],
+            org_managed_domains: vec![],
+            llm_governance: None,
+        }
+    }
+
+    /// A service that only listens on the host's loopback, like a local
+    /// database or dev server. Returns its port and a flag set on connect.
+    async fn host_only_service() -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = hit.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecret")
+                    .await;
+            }
+        });
+        (port, hit)
+    }
+
+    async fn send_raw(proxy: SocketAddr, request: String) -> String {
+        let mut s = TcpStream::connect(proxy).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+
+    #[tokio::test]
+    async fn connect_to_host_loopback_is_refused() {
+        let (port, hit) = host_only_service().await;
+        let proxy = start_proxy(open_config(), HashMap::new(), PlaceholderMap::new())
+            .await
+            .unwrap();
+        let resp = send_raw(
+            proxy.addr,
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn plain_http_to_localhost_name_is_refused() {
+        let (port, hit) = host_only_service().await;
+        let proxy = start_proxy(open_config(), HashMap::new(), PlaceholderMap::new())
+            .await
+            .unwrap();
+        let resp = send_raw(
+            proxy.addr,
+            format!("GET http://localhost:{port}/ HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn allowlist_only_rules_block_unlisted_hosts() {
+        let mut config = open_config();
+        config.allowed_hosts = vec!["api.openai.com".to_string()];
+        config.apply_domain_rules(&crate::config::DomainConfig {
+            allow: vec!["*.github.com".to_string()],
+            block: vec![],
+            allowlist_only: true,
+        });
+        assert!(is_host_allowed("api.openai.com", &config));
+        assert!(is_host_allowed("api.github.com", &config));
+        assert!(!is_host_allowed("example.com", &config));
+
+        let proxy = start_proxy(config, HashMap::new(), PlaceholderMap::new())
+            .await
+            .unwrap();
+        let resp = send_raw(
+            proxy.addr,
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n".to_string(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+        assert!(
+            resp.contains("not in this sandbox's allowed hosts"),
+            "got: {resp}"
+        );
+    }
+
+    #[test]
+    fn no_domain_rules_keeps_proxy_open() {
+        let mut config = open_config();
+        config.allowed_hosts = vec!["api.openai.com".to_string()];
+        config.apply_domain_rules(&crate::config::DomainConfig::default());
+        assert!(!config.allowlist_only);
+        assert!(is_host_allowed("example.com", &config));
+    }
+
+    #[tokio::test]
+    async fn listed_ip_literal_may_reach_loopback() {
+        let (port, hit) = host_only_service().await;
+        let mut config = open_config();
+        config.allowed_hosts = vec!["127.0.0.1".to_string()];
+        let proxy = start_proxy(config, HashMap::new(), PlaceholderMap::new())
+            .await
+            .unwrap();
+        let resp = send_raw(
+            proxy.addr,
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

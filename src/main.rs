@@ -24,6 +24,7 @@ mod docker_backend;
 ))]
 pub mod docker_rex;
 mod durable_storage;
+mod egress;
 mod events;
 mod firecracker_client;
 mod full_state;

@@ -318,11 +318,24 @@ agentkernel sandbox create my-agent --secret OPENAI_API_KEY:api.openai.com
 
 # Inside the sandbox:
 # - curl https://api.openai.com/v1/models → Authorization header injected automatically
-# - curl https://evil.com → blocked (403)
 # - echo $OPENAI_API_KEY → "ak-proxy-managed" (placeholder, not the real key)
+# - curl https://evil.com → passes through without the key (blocked with allowlist_only, below)
+# - curl http://127.0.0.1:5432 via the proxy → blocked (403): no host-only services
 ```
 
-The sandbox sees placeholder env vars so tools don't fail existence checks, but the real secret never crosses the VM boundary. Unauthorized hosts are blocked entirely. This is a fundamentally different security model from injecting secrets as environment variables or mounted files.
+The sandbox sees placeholder env vars so tools don't fail existence checks, but the real secret never crosses the VM boundary, and the key is only ever sent to its bound host. This is a fundamentally different security model from injecting secrets as environment variables or mounted files.
+
+**Which hosts the proxy forwards to.** By default the proxy forwards to any host, so sandboxes that install packages or browse keep working. To allow only listed hosts, set `allowlist_only` in the sandbox's `agentkernel.toml`; hosts with a `--secret` binding are always allowed:
+
+```toml
+[security.domains]
+allow = ["*.github.com", "pypi.org", "files.pythonhosted.org"]
+allowlist_only = true   # everything else gets a 403 with the reason
+```
+
+These rules cover traffic sent through the proxy (`HTTP_PROXY`/`HTTPS_PROXY`). A program that ignores those variables and opens its own connections is not filtered; use `network = false` when a sandbox must not reach anything.
+
+**Host services are off limits.** The proxy runs on your machine, so it resolves each name once and refuses loopback, link-local, cloud metadata (`169.254.169.254` and others) and your machine's own interface addresses, then dials the address it checked. To let a sandbox reach a local service on purpose, list its IP literal in `allow` (for example `"127.0.0.1"`).
 
 Three vault backends for storing secrets: file (default), environment variables (CI/CD), or OS keychain (macOS Keychain, Linux secret-service). File-based injection via VSOCK is also supported for secrets that aren't HTTP headers.
 

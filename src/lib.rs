@@ -18,6 +18,7 @@ pub mod docker_backend;
 ))]
 pub mod docker_rex;
 pub mod durable_storage;
+pub mod egress;
 pub mod firecracker_client;
 pub mod full_state;
 mod git_worktree;
