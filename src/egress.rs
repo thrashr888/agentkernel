@@ -214,7 +214,7 @@ fn check(ip: IpAddr, allowed_hosts: &[String], host_addrs: &HostAddrs) -> Option
     if literal_listed(ip, allowed_hosts) {
         return None;
     }
-    denied_class(ip).or_else(|| host_addrs.contains(ip).then_some("this host's own"))
+    denied_class(ip).or_else(|| host_addrs.contains(ip).then_some("host interface"))
 }
 
 /// Resolve `host` once and return an address the proxy may dial.
@@ -227,10 +227,13 @@ pub async fn resolve_checked(
     allowed_hosts: &[String],
 ) -> Result<SocketAddr, Refusal> {
     let host_addrs = HostAddrs::current();
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     let refuse = |class: &str| Refusal {
-        reason: format!(
-            "{host}:{port} resolves to a {class} address, which sandboxes may not reach"
-        ),
+        reason: format!("{target} resolves to a {class} address, which sandboxes may not reach"),
     };
 
     if let Ok(ip) = host.parse::<IpAddr>() {
