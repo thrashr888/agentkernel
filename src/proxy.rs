@@ -199,6 +199,42 @@ pub struct ProxyHandle {
     pub shutdown_tx: oneshot::Sender<()>,
     /// Hook registry for managing hooks at runtime
     pub hook_registry: HookRegistry,
+    /// Peers allowed to use this proxy (see [`ProxyHandle::pin_peers`]).
+    peers: PeerPin,
+}
+
+/// The sandbox addresses a proxy serves. Empty means not pinned yet.
+type PeerPin = Arc<std::sync::RwLock<Vec<std::net::IpAddr>>>;
+
+impl ProxyHandle {
+    /// Serve only the sandbox at these addresses (plus loopback).
+    ///
+    /// On a shared bridge (Linux docker0, Apple vmnet) every container can
+    /// reach the proxy's address, and the proxy injects this sandbox's
+    /// secrets for whoever connects. Once pinned, connections from any
+    /// other address are closed.
+    pub fn pin_peers(&self, ips: Vec<std::net::IpAddr>) {
+        if let Ok(mut peers) = self.peers.write() {
+            *peers = ips;
+        }
+    }
+}
+
+fn peer_allowed(peers: &PeerPin, peer: std::net::IpAddr) -> bool {
+    let peer = match peer {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(peer),
+        v4 => v4,
+    };
+    if peer.is_loopback() {
+        return true;
+    }
+    match peers.read() {
+        Ok(list) => list.is_empty() || list.contains(&peer),
+        Err(_) => false,
+    }
 }
 
 /// Shared state for the proxy.
@@ -394,7 +430,8 @@ pub async fn start_proxy(
     }));
 
     // Spawn the proxy accept loop
-    let _handle = tokio::spawn(run_proxy(listener, state, shutdown_rx));
+    let peers: PeerPin = Arc::default();
+    let _handle = tokio::spawn(run_proxy(listener, state, shutdown_rx, peers.clone()));
 
     eprintln!("[proxy] Listening on {}", actual_addr);
 
@@ -403,6 +440,7 @@ pub async fn start_proxy(
         ca_cert_pem,
         shutdown_tx,
         hook_registry,
+        peers,
     })
 }
 
@@ -410,12 +448,18 @@ async fn run_proxy(
     listener: TcpListener,
     state: Arc<RwLock<ProxyState>>,
     mut shutdown_rx: oneshot::Receiver<()>,
+    peers: PeerPin,
 ) {
     loop {
         tokio::select! {
             result = listener.accept() => {
                 match result {
-                    Ok((stream, _addr)) => {
+                    Ok((stream, addr)) => {
+                        if !peer_allowed(&peers, addr.ip()) {
+                            eprintln!("[proxy] Refused connection from {} (not this sandbox)", addr.ip());
+                            drop(stream);
+                            continue;
+                        }
                         let state = state.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(stream, state).await {
@@ -1652,6 +1696,21 @@ mod egress_tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
         assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn pinned_proxy_serves_only_its_sandbox_and_loopback() {
+        let peers: PeerPin = Arc::default();
+        let a: std::net::IpAddr = "172.17.0.2".parse().unwrap();
+        let b: std::net::IpAddr = "172.17.0.3".parse().unwrap();
+        // Unpinned: anyone (the start window, and backends we can't pin).
+        assert!(peer_allowed(&peers, b));
+        *peers.write().unwrap() = vec![a];
+        assert!(peer_allowed(&peers, a));
+        assert!(!peer_allowed(&peers, b));
+        assert!(peer_allowed(&peers, "127.0.0.1".parse().unwrap()));
+        assert!(peer_allowed(&peers, "::ffff:172.17.0.2".parse().unwrap()));
+        assert!(!peer_allowed(&peers, "::ffff:172.17.0.3".parse().unwrap()));
     }
 
     #[tokio::test]

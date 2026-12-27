@@ -3516,6 +3516,33 @@ impl VmManager {
                 }];
                 sandbox.inject_files(&ca_files).await?;
 
+                // Serve only this sandbox: other containers on the same
+                // bridge can reach the proxy's address too (#248). Docker
+                // Desktop on macOS forwards host.docker.internal to host
+                // loopback, so the peer address there says nothing; the
+                // host guard below covers other AgentKernel sandboxes.
+                let pin = !(cfg!(target_os = "macos")
+                    && matches!(backend, BackendType::Docker | BackendType::Podman));
+                match pin
+                    .then(|| self.get_container_ip(name))
+                    .flatten()
+                    .and_then(|ip| ip.parse().ok())
+                {
+                    Some(ip) => handle.pin_peers(vec![ip]),
+                    None if pin
+                        && matches!(
+                            backend,
+                            BackendType::Docker | BackendType::Podman | BackendType::Apple
+                        ) =>
+                    {
+                        eprintln!(
+                            "Warning: could not find {}'s address; its secret proxy answers any client that can reach it.",
+                            name
+                        )
+                    }
+                    None => {}
+                }
+
                 // Create a combined CA bundle: system certs + our proxy CA.
                 // This works across distros (Debian: /etc/ssl/certs/ca-certificates.crt,
                 // Alpine: /etc/ssl/certs/ca-certificates.crt, RHEL: /etc/pki/tls/certs/ca-bundle.crt).
@@ -6001,6 +6028,19 @@ impl VmManager {
                 port
             )
         })?;
+        let runtime = match backend {
+            BackendType::Podman => crate::backend::ContainerRuntime::Podman,
+            _ => crate::backend::ContainerRuntime::Docker,
+        };
+        if !cfg!(target_os = "macos")
+            && let Some(ip) = crate::backend::docker::get_container_ip_with_runtime(
+                runtime,
+                &format!("agentkernel-{}", name),
+            )
+            .and_then(|ip| ip.parse().ok())
+        {
+            handle.pin_peers(vec![ip]);
+        }
         if let Err(e) = install_proxy_ca_in_container(backend, name, &handle.ca_cert_pem).await {
             let _ = handle.shutdown_tx.send(());
             return Err(e.context("could not give the container the new proxy CA"));
