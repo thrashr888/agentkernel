@@ -21,7 +21,7 @@ use std::time::Duration;
 
 /// Local image with iptables, built once from Alpine.
 pub const HELPER_IMAGE: &str = "agentkernel-hostguard:1";
-const HELPER_DOCKERFILE: &str = "FROM alpine:3.20\nRUN apk add --no-cache iptables ip6tables\n";
+const HELPER_DOCKERFILE: &str = "FROM alpine:3.24\nRUN apk add --no-cache iptables ip6tables\n";
 
 /// Shell script run inside the helper. Inputs come from env vars:
 /// PROXY_HOST, PROXY_PORT, HOST_ADDRS, ALLOW (space-separated).
