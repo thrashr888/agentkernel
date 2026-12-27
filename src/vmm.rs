@@ -2469,6 +2469,7 @@ impl VmManager {
         resolved: &HashMap<String, String>,
         backend: BackendType,
         model_governance: Option<&crate::model_governance::ModelGovernancePolicy>,
+        domain_rules: &crate::config::DomainConfig,
     ) -> Result<()> {
         match crate::vsock_secrets::inject_secrets_as_placeholders(
             sandbox,
@@ -2484,7 +2485,7 @@ impl VmManager {
                     crate::vsock_secrets::DEFAULT_SECRETS_PATH,
                 );
                 if !placeholder_map.is_empty() {
-                    let proxy_config = crate::proxy::ProxyConfig {
+                    let mut proxy_config = crate::proxy::ProxyConfig {
                         listen_addr: proxy_listen_addr(backend)?,
                         bindings: Vec::new(),
                         allowed_hosts: Vec::new(),
@@ -2497,6 +2498,7 @@ impl VmManager {
                         org_managed_domains: Vec::new(),
                         llm_governance: model_governance.cloned(),
                     };
+                    proxy_config.apply_domain_rules(domain_rules);
                     match crate::proxy::start_proxy(proxy_config, HashMap::new(), placeholder_map)
                         .await
                     {
@@ -2698,6 +2700,29 @@ impl VmManager {
             );
         }
         Ok(())
+    }
+
+    /// The sandbox's `[security.domains]` rules, which its secret proxy
+    /// enforces. Uses the same config file as model governance: the persisted
+    /// path, or `agentkernel.toml` when none was saved. No file, or a
+    /// devcontainer file, means no rules (open access, as before).
+    fn proxy_domain_rules(state: &SandboxState) -> Result<crate::config::DomainConfig> {
+        let configured_path = state.config_path.as_ref().map(PathBuf::from);
+        let path = configured_path.unwrap_or_else(|| PathBuf::from("agentkernel.toml"));
+        let is_devcontainer = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "json" | "jsonc"));
+        if !path.exists() || is_devcontainer {
+            return Ok(crate::config::DomainConfig::default());
+        }
+        let config = Config::from_file_cached(&path).with_context(|| {
+            format!(
+                "could not read [security.domains] for the sandbox proxy from {}",
+                path.display()
+            )
+        })?;
+        Ok(config.security.domains)
     }
 
     /// Resolve model governance from trusted server configuration and the
@@ -3071,7 +3096,7 @@ impl VmManager {
                 let allowed_hosts: Vec<String> =
                     bindings.iter().map(|b| b.target_host.clone()).collect();
                 // Bind proxy only on the interface the sandbox uses to reach the host
-                let proxy_config = ProxyConfig {
+                let mut proxy_config = ProxyConfig {
                     listen_addr: proxy_listen_addr(backend)?,
                     bindings,
                     allowed_hosts,
@@ -3084,6 +3109,7 @@ impl VmManager {
                     org_managed_domains: Vec::new(),
                     llm_governance: model_governance.clone(),
                 };
+                proxy_config.apply_domain_rules(&Self::proxy_domain_rules(&state)?);
 
                 match crate::proxy::start_proxy(
                     proxy_config,
@@ -3222,7 +3248,7 @@ impl VmManager {
                         let org_domains: Vec<String> =
                             org_bindings.iter().map(|b| b.target_host.clone()).collect();
                         let allowed_hosts = org_domains.clone();
-                        let proxy_config = ProxyConfig {
+                        let mut proxy_config = ProxyConfig {
                             listen_addr: proxy_listen_addr(backend)?,
                             bindings: org_bindings,
                             allowed_hosts,
@@ -3235,6 +3261,7 @@ impl VmManager {
                             org_managed_domains: org_domains,
                             llm_governance: model_governance.clone(),
                         };
+                        proxy_config.apply_domain_rules(&Self::proxy_domain_rules(&state)?);
 
                         match crate::proxy::start_proxy(
                             proxy_config,
@@ -3536,6 +3563,7 @@ impl VmManager {
                         &resolved,
                         backend,
                         model_governance.as_ref(),
+                        &Self::proxy_domain_rules(&state)?,
                     )
                     .await?;
                 } else {
@@ -5923,7 +5951,7 @@ impl VmManager {
         let mut listen_addr = proxy_listen_addr(backend)?;
         listen_addr.set_port(port);
         let allowed_hosts = bindings.iter().map(|b| b.target_host.clone()).collect();
-        let proxy_config = ProxyConfig {
+        let mut proxy_config = ProxyConfig {
             listen_addr,
             bindings,
             allowed_hosts,
@@ -5936,6 +5964,7 @@ impl VmManager {
             org_managed_domains: Vec::new(),
             llm_governance: model_governance,
         };
+        proxy_config.apply_domain_rules(&Self::proxy_domain_rules(state)?);
         let handle = crate::proxy::start_proxy(
             proxy_config,
             resolved_secrets,

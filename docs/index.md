@@ -105,11 +105,11 @@ agentkernel sandbox create my-agent --secret OPENAI_API_KEY:api.openai.com
 
 # Inside the sandbox:
 # curl https://api.openai.com/v1/models → Authorization header injected
-# curl https://evil.com → blocked (403)
 # echo $OPENAI_API_KEY → "ak-proxy-managed" (placeholder)
+# curl https://evil.com → no key sent; blocked (403) with allowlist_only
 ```
 
-With proxy injection, the sandbox sees placeholder environment values and the real key stays on the host. The proxy restricts the destinations it forwards to. File injection and explicit environment passthrough have a different contract: the workload can read those real credentials. See [secret delivery methods](features/secrets.md), and note that full-state Firecracker checkpoints currently reject sandboxes using host-side proxies.
+With proxy injection, the sandbox sees placeholder environment values and the real key stays on the host. The proxy never forwards to services on the host itself, and with `allowlist_only` in [`[security.domains]`](config/security.md#domain-filtering) it forwards only to listed hosts. File injection and explicit environment passthrough have a different contract: the workload can read those real credentials. See [secret delivery methods](features/secrets.md), and note that full-state Firecracker checkpoints currently reject sandboxes using host-side proxies.
 
 ## It runs everywhere
 

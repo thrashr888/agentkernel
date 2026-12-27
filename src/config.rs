@@ -1473,11 +1473,14 @@ impl Config {
             }
         }
 
-        // Warn that domain filtering is not yet enforced at runtime
+        // Domain rules are enforced by the secret proxy, which only runs for
+        // sandboxes with secrets or model governance, and only sees traffic
+        // that is sent through it (HTTP_PROXY/HTTPS_PROXY).
         if self.security.domains.has_rules() && perms.network {
             warnings.push(
-                "Domain filtering rules are configured but runtime DNS enforcement \
-                 is not yet implemented. Rules are recorded for future use."
+                "Domain rules in [security.domains] apply to traffic sent through the \
+                 secret proxy (sandboxes with --secret or model governance). Other \
+                 connections are not filtered; use network = false to cut them off."
                     .to_string(),
             );
         }

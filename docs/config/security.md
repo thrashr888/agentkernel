@@ -70,7 +70,9 @@ A process can read credentials passed in its environment; other processes may al
 
 ## Domain Filtering
 
-> **Not yet enforced at runtime.** Rules are parsed and validated but DNS enforcement requires the Firecracker backend. A warning is printed at startup when domain rules are configured.
+Domain rules are enforced by the host-side secret proxy, which runs for sandboxes with `--secret` bindings, placeholder secrets or model governance. Blocked requests get a `403` whose body says why. The rules only cover traffic sent through the proxy (`HTTP_PROXY`/`HTTPS_PROXY`); a program that opens its own connections is not filtered, so use `network = false` when a sandbox must not reach anything. Without rules the proxy forwards to any host, as before. Hosts with a `--secret` binding are always allowed.
+
+Whatever the rules, the proxy resolves each name once, refuses loopback, link-local, cloud metadata and the host's own interface addresses, and dials the address it checked. List an IP literal in `allow` (for example `"127.0.0.1"`) to let a sandbox reach that local address on purpose.
 
 ```toml
 [security.domains]
