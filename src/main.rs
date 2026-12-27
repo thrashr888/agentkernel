@@ -31,6 +31,7 @@ mod full_state;
 mod git_utils;
 mod git_worktree;
 mod guest_agent_stamp;
+mod host_guard;
 mod http_api;
 mod hyperlight_backend;
 mod image_builder;

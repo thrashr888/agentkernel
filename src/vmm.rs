@@ -3538,6 +3538,38 @@ impl VmManager {
                         "update-ca-certificates 2>/dev/null || update-ca-trust 2>/dev/null || true",
                     ])
                     .await;
+
+                // Containers can reach the host without the proxy (bridge
+                // gateway, host.docker.internal, the host's LAN address).
+                // Block that, leaving only the proxy port.
+                if matches!(backend, BackendType::Docker | BackendType::Podman) {
+                    let proxy_port = handle.addr.port();
+                    drop(handles);
+                    let guest_proxy_host = if cfg!(target_os = "macos") {
+                        "host.docker.internal".to_string()
+                    } else {
+                        "172.17.0.1".to_string()
+                    };
+                    let allow = Self::proxy_domain_rules(&state)
+                        .map(|rules| crate::host_guard::allowed_literals(&rules.allow))
+                        .unwrap_or_default();
+                    match crate::host_guard::guard_container(
+                        container_cli(backend),
+                        &format!("agentkernel-{}", name),
+                        &guest_proxy_host,
+                        proxy_port,
+                        &allow,
+                    )
+                    .await
+                    {
+                        Ok(summary) => eprintln!("Host guard on for {}: {}", name, summary),
+                        Err(e) => eprintln!(
+                            "Warning: could not block direct host access for {}: {:#}. \
+                             The sandbox can still connect to services on this host without the proxy.",
+                            name, e
+                        ),
+                    }
+                }
             }
         }
 

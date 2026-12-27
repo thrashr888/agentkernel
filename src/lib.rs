@@ -23,6 +23,7 @@ pub mod firecracker_client;
 pub mod full_state;
 mod git_worktree;
 pub mod guest_agent_stamp;
+pub mod host_guard;
 pub mod hyperlight_backend;
 pub mod interactive_permissions;
 pub mod languages;

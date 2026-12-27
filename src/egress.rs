@@ -125,6 +125,10 @@ impl HostAddrs {
         Self(interface_addrs())
     }
 
+    pub fn addrs(&self) -> &[IpAddr] {
+        &self.0
+    }
+
     fn contains(&self, ip: IpAddr) -> bool {
         let ip = match ip {
             IpAddr::V6(v6) => embedded_v4(&v6).map(IpAddr::V4).unwrap_or(ip),
