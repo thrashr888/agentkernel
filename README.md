@@ -335,7 +335,7 @@ allowlist_only = true   # everything else gets a 403 with the reason
 
 These rules cover traffic sent through the proxy (`HTTP_PROXY`/`HTTPS_PROXY`). A program that ignores those variables and opens its own connections is not filtered; use `network = false` when a sandbox must not reach anything.
 
-**Host services are off limits.** The proxy runs on your machine, so it resolves each name once and refuses loopback, link-local, cloud metadata (`169.254.169.254` and others) and your machine's own interface addresses, then dials the address it checked. To let a sandbox reach a local service on purpose, list its IP literal in `allow` (for example `"127.0.0.1"`).
+**Host services are off limits.** The proxy runs on your machine, so it resolves each name once and refuses loopback, link-local, cloud metadata (`169.254.169.254` and others) and your machine's own interface addresses, then dials the address it checked. On Docker and Podman, sandboxes with a secret also get firewall rules in their own network namespace that block direct connections to the host (bridge gateway, `host.docker.internal`, the host's LAN addresses) and to link-local metadata, leaving only the proxy port and DNS. The rules are installed by a short-lived helper container (`agentkernel-hostguard:1`, built from Alpine on first use); the sandbox never gets `NET_ADMIN`, so it can't remove them. To let a sandbox reach a local service on purpose, list its IP literal in `allow` (for example `"127.0.0.1"` or `"172.17.0.1"`).
 
 Three vault backends for storing secrets: file (default), environment variables (CI/CD), or OS keychain (macOS Keychain, Linux secret-service). File-based injection via VSOCK is also supported for secrets that aren't HTTP headers.
 

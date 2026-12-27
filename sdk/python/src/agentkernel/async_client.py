@@ -35,7 +35,7 @@ from .types import (
     StreamEvent,
 )
 
-SDK_VERSION = "0.21.8"
+SDK_VERSION = "0.21.9"
 
 
 class AsyncSandboxSession:
