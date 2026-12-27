@@ -95,6 +95,31 @@ fn test_run_help() {
 }
 
 #[test]
+fn test_run_rejects_unsupported_secret_flags_before_backend_selection() {
+    for flags in [
+        &["--secret", "TEST_KEY:example.test"][..],
+        &["--secret-file", "TEST_KEY"][..],
+        &["--placeholder-secrets"][..],
+    ] {
+        let mut args = vec!["run", "--backend", "does-not-exist"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["echo", "not run"]);
+        let (exit_code, stdout, stderr) = run_cmd(&args);
+        assert_ne!(exit_code, 0);
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(
+            stderr.contains("agentkernel run does not support"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("use agentkernel sandbox create"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("TEST_KEY"), "{stderr}");
+    }
+}
+
+#[test]
 fn test_run_build_conflicts_with_explicit_image() {
     let (exit_code, _stdout, stderr) =
         // Legacy compatibility: an explicit old tag is still parsed as an image choice.
