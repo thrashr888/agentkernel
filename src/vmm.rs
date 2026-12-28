@@ -7147,8 +7147,8 @@ mod tests {
     #[tokio::test]
     async fn rex_preflight_does_not_bind_keys_on_unsupported_sandboxes() {
         for (backend, expected) in [
-            (BackendType::Podman, "not podman here"),
-            (BackendType::Firecracker, "not firecracker here"),
+            (BackendType::Podman, "Podman sandboxes keep SSH"),
+            (BackendType::Firecracker, "no network card"),
             (BackendType::Docker, "SSH is off"),
         ] {
             let temp = TempDir::new().unwrap();
