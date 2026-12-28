@@ -1925,7 +1925,12 @@ impl VmManager {
                 .get_mut(name)
                 .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' not found", name))?;
             state.ssh_enabled = enabled;
-            if !enabled && state.backend == Some(BackendType::Docker) {
+            if !enabled
+                && matches!(
+                    state.backend,
+                    Some(BackendType::Docker | BackendType::Podman)
+                )
+            {
                 state.ssh_host_port = None;
                 state.docker_ssh_launch = None;
             }
@@ -3416,6 +3421,13 @@ impl VmManager {
             self.sandboxes.insert(name.to_string(), pending);
         }
 
+        if backend == BackendType::Podman && config.ssh.is_some() {
+            // Never keep a port from an earlier start, even if this one fails.
+            let mut cleared = self.sandboxes[name].clone();
+            cleared.ssh_host_port = None;
+            self.save_sandbox(&cleared)?;
+            self.sandboxes.insert(name.to_string(), cleared);
+        }
         if backend == BackendType::Docker && config.ssh.is_some() {
             #[cfg(all(
                 target_os = "macos",
@@ -3708,8 +3720,12 @@ impl VmManager {
 
             if let Some(launch) = &docker_ssh_launch {
                 ssh_port = Some(launch.port);
+            } else if ssh_port.is_none() && backend == BackendType::Podman {
+                // Podman publishes implicit SSH on 127.0.0.1 only. Accept exactly
+                // that, from a local Podman, or record no port at all.
+                ssh_port = podman_loopback_ssh_port(name);
             } else if ssh_port.is_none() {
-                // Ask Docker or Podman for the auto-assigned host port
+                // Ask Docker for the auto-assigned host port
                 let container_name = format!("agentkernel-{}", name);
                 if let Ok(output) = std::process::Command::new(container_cli(backend))
                     .args(["port", &container_name, "22"])
@@ -5285,7 +5301,7 @@ impl VmManager {
             .get(name)
             .and_then(|state| state.backend)
             .unwrap_or(self.backend);
-        if backend == BackendType::Docker
+        if matches!(backend, BackendType::Docker | BackendType::Podman)
             && let Some(state) = self.sandboxes.get(name)
             && (state.docker_ssh_launch.is_some() || state.ssh_host_port.is_some())
         {
@@ -6778,6 +6794,88 @@ impl VmManager {
     }
 }
 
+/// The host port Podman published for this sandbox's sshd, only when Podman
+/// is local and reports exactly one `127.0.0.1:<port>` route for 22/tcp.
+fn podman_loopback_ssh_port(name: &str) -> Option<u16> {
+    let local = std::env::var("CONTAINER_HOST")
+        .map(|host| podman_uri_is_local(&host))
+        .unwrap_or(true)
+        && std::process::Command::new("podman")
+            .args([
+                "system",
+                "connection",
+                "list",
+                "--format",
+                "{{.Default}}\t{{.URI}}",
+            ])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .is_some_and(|output| {
+                podman_default_connection_is_local(&String::from_utf8_lossy(&output.stdout))
+            });
+    if !local {
+        eprintln!(
+            "Warning: Podman is using a remote connection, so no local SSH port is recorded."
+        );
+        return None;
+    }
+    let output = std::process::Command::new("podman")
+        .args(["port", &format!("agentkernel-{name}"), "22/tcp"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_loopback_port(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `127.0.0.1:<nonzero port>` as the only line, else `None`.
+fn parse_loopback_port(output: &str) -> Option<u16> {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let port: u16 = line.strip_prefix("127.0.0.1:")?.parse().ok()?;
+    (port != 0).then_some(port)
+}
+
+/// A Podman service URI on this machine: a Unix socket, or SSH/TCP to loopback
+/// (the macOS podman machine forwards published ports to 127.0.0.1).
+fn podman_uri_is_local(uri: &str) -> bool {
+    if uri.is_empty() || uri.starts_with("unix://") {
+        return true;
+    }
+    let Some((_, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// No connections means native Podman; otherwise the default must be local.
+fn podman_default_connection_is_local(list: &str) -> bool {
+    let rows: Vec<&str> = list
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if rows.is_empty() {
+        return true;
+    }
+    rows.iter()
+        .filter_map(|row| row.split_once('\t'))
+        .find(|(default, _)| default.trim() == "true")
+        .is_some_and(|(_, uri)| podman_uri_is_local(uri.trim()))
+}
+
 /// Why Open in Rex can't run on this backend yet, in one plain sentence, or
 /// `None` when it can (issue #252).
 fn rex_unsupported_reason(backend: BackendType, macos: bool) -> Option<String> {
@@ -7010,6 +7108,47 @@ fn default_proxy_listen_addr(backend: BackendType, is_macos: bool) -> std::net::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn podman_ssh_port_must_be_one_nonzero_loopback_route() {
+        assert_eq!(super::parse_loopback_port("127.0.0.1:34173\n"), Some(34173));
+        assert_eq!(super::parse_loopback_port("127.0.0.1:0\n"), None);
+        assert_eq!(super::parse_loopback_port("0.0.0.0:34173\n"), None);
+        assert_eq!(super::parse_loopback_port("[::]:34173\n"), None);
+        assert_eq!(
+            super::parse_loopback_port("127.0.0.1:34173\n0.0.0.0:34173\n"),
+            None
+        );
+        assert_eq!(
+            super::parse_loopback_port("127.0.0.1:34173\n127.0.0.1:34174\n"),
+            None
+        );
+        assert_eq!(super::parse_loopback_port("192.168.1.5:34173"), None);
+        assert_eq!(super::parse_loopback_port(""), None);
+        assert_eq!(super::parse_loopback_port("Error: no such container"), None);
+    }
+
+    #[test]
+    fn podman_connection_must_be_local() {
+        assert!(super::podman_uri_is_local("unix:///run/podman/podman.sock"));
+        assert!(super::podman_uri_is_local(
+            "ssh://core@127.0.0.1:52341/run/user/501/podman/podman.sock"
+        ));
+        assert!(!super::podman_uri_is_local(
+            "ssh://core@build.example.com:22/run/podman.sock"
+        ));
+        assert!(!super::podman_uri_is_local("tcp://10.0.0.4:8080"));
+        assert!(super::podman_default_connection_is_local(""));
+        assert!(super::podman_default_connection_is_local(
+            "true\tssh://core@127.0.0.1:52341/run/user/501/podman/podman.sock\nfalse\tssh://root@10.0.0.4/run/podman.sock\n"
+        ));
+        assert!(!super::podman_default_connection_is_local(
+            "false\tssh://core@127.0.0.1:52341/x\ntrue\tssh://root@10.0.0.4/run/podman.sock\n"
+        ));
+        assert!(!super::podman_default_connection_is_local(
+            "false\tssh://core@127.0.0.1:52341/x\n"
+        ));
+    }
+
     #[test]
     fn open_in_rex_names_a_reason_for_every_unsupported_backend() {
         use crate::backend::BackendType::*;
