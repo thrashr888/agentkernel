@@ -39,8 +39,8 @@ impl ContainerRuntime {
     }
 }
 
-/// SSH on, with no explicit port 22 mapping: the backend publishes sshd on
-/// IPv4 loopback only, so it is never reachable from other machines.
+/// SSH on, with no explicit port 22 mapping: the backend asks the runtime to
+/// publish sshd on its IPv4 loopback, not on every interface.
 fn auto_docker_ssh_port(runtime: ContainerRuntime, config: &SandboxConfig) -> bool {
     matches!(runtime, ContainerRuntime::Docker | ContainerRuntime::Podman)
         && config.ssh.as_ref().is_some_and(|ssh| ssh.enabled)
