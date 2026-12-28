@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	sdkVersion     = "0.21.9"
+	sdkVersion     = "0.21.10"
 	defaultBaseURL = "http://localhost:18888"
 	defaultTimeout = 30 * time.Second
 )
