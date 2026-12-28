@@ -6849,8 +6849,9 @@ fn parse_loopback_port(output: &str) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
-/// A Podman service URI on this machine: a Unix socket, or SSH/TCP to loopback
-/// (the macOS podman machine forwards published ports to 127.0.0.1).
+/// A Podman service URI on this machine: a Unix socket, or SSH to loopback at
+/// a running macOS podman machine's SSH port (it forwards published ports to
+/// 127.0.0.1). tcp:// and every other scheme are refused.
 fn podman_uri_is_local(uri: &str, machine_ssh_ports: &[u16]) -> bool {
     if uri.is_empty() || uri.starts_with("unix://") {
         return true;
