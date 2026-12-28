@@ -3502,7 +3502,10 @@ memory_mb = 512
                         state
                             .ports
                             .iter()
-                            .find(|p| p.container_port == 22)
+                            .find(|p| {
+                                p.container_port == 22
+                                    && p.protocol == crate::backend::PortProtocol::Tcp
+                            })
                             .and_then(|p| p.host_port)
                     })
                     .ok_or_else(|| {
@@ -3774,7 +3777,10 @@ memory_mb = 512
                         state
                             .ports
                             .iter()
-                            .find(|p| p.container_port == 22)
+                            .find(|p| {
+                                p.container_port == 22
+                                    && p.protocol == crate::backend::PortProtocol::Tcp
+                            })
                             .and_then(|p| p.host_port)
                     });
 
@@ -3826,7 +3832,10 @@ memory_mb = 512
                         state
                             .ports
                             .iter()
-                            .find(|p| p.container_port == 22)
+                            .find(|p| {
+                                p.container_port == 22
+                                    && p.protocol == crate::backend::PortProtocol::Tcp
+                            })
                             .and_then(|p| p.host_port)
                     })
                     .ok_or_else(|| {

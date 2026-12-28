@@ -3715,7 +3715,7 @@ impl VmManager {
             let mut ssh_port = state
                 .ports
                 .iter()
-                .find(|p| p.container_port == 22)
+                .find(|p| is_tcp_ssh_mapping(p))
                 .and_then(|p| p.host_port);
 
             if let Some(launch) = &docker_ssh_launch {
@@ -3747,7 +3747,7 @@ impl VmManager {
                     s.ssh_host_port = Some(port);
                     ready_docker_ssh_launch = docker_ssh_launch;
                     // Also update the port mapping so it's visible in list/info
-                    if let Some(pm) = s.ports.iter_mut().find(|p| p.container_port == 22) {
+                    if let Some(pm) = s.ports.iter_mut().find(|p| is_tcp_ssh_mapping(p)) {
                         pm.host_port = Some(port);
                     }
                 }
@@ -6797,26 +6797,29 @@ impl VmManager {
 /// The host port Podman published for this sandbox's sshd, only when Podman
 /// is local and reports exactly one `127.0.0.1:<port>` route for 22/tcp.
 fn podman_loopback_ssh_port(name: &str) -> Option<u16> {
-    let local = std::env::var("CONTAINER_HOST")
-        .map(|host| podman_uri_is_local(&host))
-        .unwrap_or(true)
+    let host_override = std::env::var("CONTAINER_HOST").unwrap_or_default();
+    let named = std::env::var("CONTAINER_CONNECTION").unwrap_or_default();
+    let local = podman_uri_is_local(&host_override)
         && std::process::Command::new("podman")
             .args([
                 "system",
                 "connection",
                 "list",
                 "--format",
-                "{{.Default}}\t{{.URI}}",
+                "{{.Name}}\t{{.Default}}\t{{.URI}}",
             ])
             .output()
             .ok()
             .filter(|output| output.status.success())
             .is_some_and(|output| {
-                podman_default_connection_is_local(&String::from_utf8_lossy(&output.stdout))
+                podman_effective_connection_is_local(
+                    &String::from_utf8_lossy(&output.stdout),
+                    &named,
+                )
             });
     if !local {
         eprintln!(
-            "Warning: Podman is using a remote connection, so no local SSH port is recorded."
+            "Warning: Podman is using a connection that isn't on this machine, so no local SSH port is recorded."
         );
         return None;
     }
@@ -6850,9 +6853,14 @@ fn podman_uri_is_local(uri: &str) -> bool {
     if uri.is_empty() || uri.starts_with("unix://") {
         return true;
     }
-    let Some((_, rest)) = uri.split_once("://") else {
+    let Some((scheme, rest)) = uri.split_once("://") else {
         return false;
     };
+    // The macOS podman machine is reached over SSH to 127.0.0.1 and forwards
+    // published ports to 127.0.0.1; any other scheme isn't verified here.
+    if scheme != "ssh" {
+        return false;
+    }
     let authority = rest.split('/').next().unwrap_or("");
     let host = authority
         .rsplit_once('@')
@@ -6861,19 +6869,35 @@ fn podman_uri_is_local(uri: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// No connections means native Podman; otherwise the default must be local.
-fn podman_default_connection_is_local(list: &str) -> bool {
-    let rows: Vec<&str> = list
+/// The connection Podman will use (CONTAINER_CONNECTION if set, else the
+/// default) must be on this machine. No connections at all means native Podman.
+/// A name that isn't listed is refused.
+fn podman_effective_connection_is_local(list: &str, named: &str) -> bool {
+    let rows: Vec<(&str, &str, &str)> = list
         .lines()
-        .filter(|line| !line.trim().is_empty())
+        .filter_map(|row| {
+            let mut parts = row.split('\t');
+            Some((
+                parts.next()?.trim(),
+                parts.next()?.trim(),
+                parts.next()?.trim(),
+            ))
+        })
         .collect();
     if rows.is_empty() {
-        return true;
+        return named.is_empty();
     }
-    rows.iter()
-        .filter_map(|row| row.split_once('\t'))
-        .find(|(default, _)| default.trim() == "true")
-        .is_some_and(|(_, uri)| podman_uri_is_local(uri.trim()))
+    let chosen = if named.is_empty() {
+        rows.iter().find(|(_, default, _)| *default == "true")
+    } else {
+        rows.iter().find(|(name, _, _)| *name == named)
+    };
+    chosen.is_some_and(|(_, _, uri)| podman_uri_is_local(uri))
+}
+
+/// A published SSH mapping: container port 22 over TCP.
+fn is_tcp_ssh_mapping(port: &crate::backend::PortMapping) -> bool {
+    port.container_port == 22 && port.protocol == crate::backend::PortProtocol::Tcp
 }
 
 /// Why Open in Rex can't run on this backend yet, in one plain sentence, or
@@ -7129,6 +7153,7 @@ mod tests {
 
     #[test]
     fn podman_connection_must_be_local() {
+        assert!(super::podman_uri_is_local(""));
         assert!(super::podman_uri_is_local("unix:///run/podman/podman.sock"));
         assert!(super::podman_uri_is_local(
             "ssh://core@127.0.0.1:52341/run/user/501/podman/podman.sock"
@@ -7136,17 +7161,45 @@ mod tests {
         assert!(!super::podman_uri_is_local(
             "ssh://core@build.example.com:22/run/podman.sock"
         ));
+        assert!(!super::podman_uri_is_local("tcp://127.0.0.1:8080"));
         assert!(!super::podman_uri_is_local("tcp://10.0.0.4:8080"));
-        assert!(super::podman_default_connection_is_local(""));
-        assert!(super::podman_default_connection_is_local(
-            "true\tssh://core@127.0.0.1:52341/run/user/501/podman/podman.sock\nfalse\tssh://root@10.0.0.4/run/podman.sock\n"
+
+        let list = "podman-machine-default\ttrue\tssh://core@127.0.0.1:52341/run/user/501/podman/podman.sock\n\
+                    build\tfalse\tssh://root@10.0.0.4/run/podman.sock\n";
+        assert!(super::podman_effective_connection_is_local("", ""));
+        assert!(!super::podman_effective_connection_is_local("", "build"));
+        assert!(super::podman_effective_connection_is_local(list, ""));
+        assert!(super::podman_effective_connection_is_local(
+            list,
+            "podman-machine-default"
         ));
-        assert!(!super::podman_default_connection_is_local(
-            "false\tssh://core@127.0.0.1:52341/x\ntrue\tssh://root@10.0.0.4/run/podman.sock\n"
+        // A named connection overrides the local default.
+        assert!(!super::podman_effective_connection_is_local(list, "build"));
+        assert!(!super::podman_effective_connection_is_local(
+            list, "missing"
         ));
-        assert!(!super::podman_default_connection_is_local(
-            "false\tssh://core@127.0.0.1:52341/x\n"
+        let remote_default =
+            "local\tfalse\tssh://core@127.0.0.1:52341/x\nbuild\ttrue\tssh://root@10.0.0.4/x\n";
+        assert!(!super::podman_effective_connection_is_local(
+            remote_default,
+            ""
         ));
+    }
+
+    #[test]
+    fn ssh_route_ignores_udp_port_22() {
+        let udp = crate::backend::PortMapping::parse("5022:22/udp").unwrap();
+        let tcp = crate::backend::PortMapping::parse("2222:22").unwrap();
+        assert!(!super::is_tcp_ssh_mapping(&udp));
+        assert!(super::is_tcp_ssh_mapping(&tcp));
+        let ports = [udp, tcp];
+        assert_eq!(
+            ports
+                .iter()
+                .find(|p| super::is_tcp_ssh_mapping(p))
+                .and_then(|p| p.host_port),
+            Some(2222)
+        );
     }
 
     #[test]
