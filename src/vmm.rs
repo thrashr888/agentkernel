@@ -6884,7 +6884,8 @@ fn running_podman_machine_ssh_ports() -> Vec<u16> {
         return Vec::new();
     }
     std::process::Command::new("podman")
-        .args(["machine", "list", "--format", "{{.Running}}\t{{.Port}}"])
+        // JSON, not a Go template: on Podman 6.2 `{{.Port}}` prints 0.
+        .args(["machine", "list", "--format", "json"])
         .output()
         .ok()
         .filter(|output| output.status.success())
@@ -6892,15 +6893,16 @@ fn running_podman_machine_ssh_ports() -> Vec<u16> {
         .unwrap_or_default()
 }
 
-fn parse_running_machine_ports(list: &str) -> Vec<u16> {
-    list.lines()
-        .filter_map(|row| {
-            let (running, port) = row.split_once('\t')?;
-            (running.trim() == "true")
-                .then(|| port.trim().parse::<u16>().ok())
-                .flatten()
-                .filter(|port| *port != 0)
-        })
+fn parse_running_machine_ports(json: &str) -> Vec<u16> {
+    let Ok(serde_json::Value::Array(machines)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    machines
+        .iter()
+        .filter(|machine| machine.get("Running").and_then(serde_json::Value::as_bool) == Some(true))
+        .filter_map(|machine| machine.get("Port").and_then(serde_json::Value::as_u64))
+        .filter_map(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
         .collect()
 }
 
@@ -7264,11 +7266,13 @@ mod tests {
 
     #[test]
     fn running_machine_ports_come_from_running_machines_only() {
-        assert_eq!(
-            super::parse_running_machine_ports("true\t60299\nfalse\t50000\ntrue\t0\ntrue\tx\n"),
-            vec![60299]
-        );
+        // Shape of `podman machine list --format json` on Podman 6.2.1 (M5).
+        let real = r#"[{"Name":"podman-machine-default*","Default":true,"Running":true,"Starting":false,"VMType":"libkrun","CPUs":6,"Memory":"4294967296","Port":60299,"RemoteUsername":"core","IdentityPath":"/Users/x/.local/share/containers/podman/machine/machine","UserModeNetworking":true}]"#;
+        assert_eq!(super::parse_running_machine_ports(real), vec![60299]);
+        let mixed = r#"[{"Running":true,"Port":60299},{"Running":false,"Port":50000},{"Running":true,"Port":0},{"Running":true}]"#;
+        assert_eq!(super::parse_running_machine_ports(mixed), vec![60299]);
         assert!(super::parse_running_machine_ports("").is_empty());
+        assert!(super::parse_running_machine_ports("true\t60299").is_empty());
     }
 
     #[test]
