@@ -39,8 +39,10 @@ impl ContainerRuntime {
     }
 }
 
+/// SSH on, with no explicit port 22 mapping: the backend publishes sshd on
+/// IPv4 loopback only, so it is never reachable from other machines.
 fn auto_docker_ssh_port(runtime: ContainerRuntime, config: &SandboxConfig) -> bool {
-    runtime == ContainerRuntime::Docker
+    matches!(runtime, ContainerRuntime::Docker | ContainerRuntime::Podman)
         && config.ssh.as_ref().is_some_and(|ssh| ssh.enabled)
         && !config
             .ports
@@ -619,8 +621,11 @@ impl Sandbox for DockerSandbox {
 
         // Resolve the target first and pass it to both commands. A failed
         // check must not fall back to publishing on a default/remote daemon.
-        let auto_ssh_endpoint = auto_docker_ssh_port(self.runtime, config)
-            .then(|| crate::ssh::local_docker_endpoint().context(
+        // Podman publishes on loopback too, but its daemon pinning and launch
+        // proof are Docker-only, so it gets no pinned endpoint here.
+        let auto_ssh_endpoint = (self.runtime == ContainerRuntime::Docker
+            && auto_docker_ssh_port(self.runtime, config))
+        .then(|| crate::ssh::local_docker_endpoint().context(
                 "Automatic Docker SSH publication requires a local Unix daemon; specify an explicit port mapping for other contexts",
             ))
             .transpose()?;
@@ -1139,7 +1144,7 @@ mod tests {
         );
         assert_eq!(
             persisted_publish_args(ContainerRuntime::Podman, &config),
-            ["-p", "8080:80"]
+            ["-p", "8080:80", "-p", "127.0.0.1::22"]
         );
         config
             .ports

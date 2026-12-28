@@ -3709,9 +3709,9 @@ impl VmManager {
             if let Some(launch) = &docker_ssh_launch {
                 ssh_port = Some(launch.port);
             } else if ssh_port.is_none() {
-                // Query Docker for the auto-assigned host port
+                // Ask Docker or Podman for the auto-assigned host port
                 let container_name = format!("agentkernel-{}", name);
-                if let Ok(output) = std::process::Command::new("docker")
+                if let Ok(output) = std::process::Command::new(container_cli(backend))
                     .args(["port", &container_name, "22"])
                     .output()
                 {
@@ -6405,13 +6405,8 @@ impl VmManager {
         // Reject unsupported setup before reading the vault, changing bindings, or
         // installing anything in the sandbox.
         let backend = state.backend.unwrap_or(self.backend);
-        if backend != BackendType::Docker
-            && !(cfg!(target_os = "macos") && backend == BackendType::Apple)
-        {
-            bail!(
-                "Open in Rex works with Docker and Apple sandboxes on macOS, not {} here.",
-                backend
-            );
+        if let Some(reason) = rex_unsupported_reason(backend, cfg!(target_os = "macos")) {
+            bail!("{reason}");
         }
         if backend == BackendType::Docker && !state.ssh_enabled {
             bail!("SSH is off for this Docker sandbox. Recreate the sandbox with SSH on.");
@@ -6783,6 +6778,49 @@ impl VmManager {
     }
 }
 
+/// Why Open in Rex can't run on this backend yet, in one plain sentence, or
+/// `None` when it can (issue #252).
+fn rex_unsupported_reason(backend: BackendType, macos: bool) -> Option<String> {
+    let why = match backend {
+        BackendType::Docker => return None,
+        BackendType::Apple if macos => return None,
+        BackendType::Apple => "Apple sandboxes only run on macOS",
+        BackendType::Podman => {
+            "Podman sandboxes keep SSH on this machine only, but AgentKernel can't yet prove \
+             which container answers that port or that the key proxy is reachable from it"
+        }
+        BackendType::Firecracker => {
+            "Firecracker sandboxes have no network card, so Rex can't reach SSH and the sandbox \
+             can't reach the key proxy"
+        }
+        BackendType::CloudHypervisor => {
+            "Cloud Hypervisor sandboxes have no SSH route from this machine yet"
+        }
+        BackendType::Hyperlight => {
+            "Hyperlight sandboxes run WebAssembly, with no shell or SSH server for Rex"
+        }
+        BackendType::Kubernetes => {
+            "Kubernetes sandboxes run in your cluster, and AgentKernel can't yet tunnel SSH and \
+             the key proxy to them"
+        }
+        BackendType::Nomad => {
+            "Nomad sandboxes run on your Nomad clients, and AgentKernel can't yet tunnel SSH and \
+             the key proxy to them"
+        }
+        BackendType::OpenShell => {
+            "OpenShell workspaces live on a remote gateway, and the key proxy runs on this machine"
+        }
+        BackendType::Daytona
+        | BackendType::Runloop
+        | BackendType::E2B
+        | BackendType::Modal
+        | BackendType::AgentComputer => {
+            "hosted sandboxes run on the provider's machines, and the key proxy runs on this one"
+        }
+    };
+    Some(format!("Open in Rex doesn't work here yet: {why}."))
+}
+
 fn container_cli(backend: BackendType) -> &'static str {
     match backend {
         BackendType::Podman => "podman",
@@ -6972,6 +7010,45 @@ fn default_proxy_listen_addr(backend: BackendType, is_macos: bool) -> std::net::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_in_rex_names_a_reason_for_every_unsupported_backend() {
+        use crate::backend::BackendType::*;
+        assert_eq!(super::rex_unsupported_reason(Docker, false), None);
+        assert_eq!(super::rex_unsupported_reason(Apple, true), None);
+        let all = [
+            Docker,
+            Podman,
+            Firecracker,
+            Apple,
+            Hyperlight,
+            CloudHypervisor,
+            Kubernetes,
+            Nomad,
+            Daytona,
+            Runloop,
+            E2B,
+            Modal,
+            AgentComputer,
+            OpenShell,
+        ];
+        for backend in all {
+            if matches!(backend, Docker) {
+                continue;
+            }
+            let reason = super::rex_unsupported_reason(backend, false)
+                .unwrap_or_else(|| panic!("{backend} should be refused off macOS"));
+            assert!(
+                reason.starts_with("Open in Rex doesn't work here yet: "),
+                "{reason}"
+            );
+            assert!(reason.ends_with('.') && !reason.ends_with(".."), "{reason}");
+        }
+        let firecracker = super::rex_unsupported_reason(Firecracker, true).unwrap();
+        assert!(firecracker.contains("no network card"), "{firecracker}");
+        let podman = super::rex_unsupported_reason(Podman, true).unwrap();
+        assert!(podman.contains("this machine only"), "{podman}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn builds_proxy_ca_bundle_without_an_existing_system_cert_directory() {

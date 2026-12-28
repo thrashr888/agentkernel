@@ -1446,11 +1446,15 @@ memory_mb = 512
                 // Handle --ssh flag: add SSH port mapping and configure SSH
                 let enable_ssh = ssh_flag || cfg.security.transport.ssh;
                 if enable_ssh {
-                    // Docker adds implicit SSH in the backend using actual loopback.
+                    // Docker and Podman add implicit SSH in the backend, on loopback only.
                     let has_ssh_port = ports.iter().any(|p| {
                         p.container_port == 22 && p.protocol == crate::backend::PortProtocol::Tcp
                     });
-                    if manager.backend() != crate::backend::BackendType::Docker && !has_ssh_port {
+                    let backend_publishes_ssh = matches!(
+                        manager.backend(),
+                        crate::backend::BackendType::Docker | crate::backend::BackendType::Podman
+                    );
+                    if !backend_publishes_ssh && !has_ssh_port {
                         ports.push(crate::backend::PortMapping {
                             host_port: None, // auto-assign
                             container_port: 22,
