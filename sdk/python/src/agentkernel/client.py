@@ -34,7 +34,7 @@ from .types import (
     StreamEvent,
 )
 
-SDK_VERSION = "0.21.9"
+SDK_VERSION = "0.21.10"
 
 
 class SandboxSession:

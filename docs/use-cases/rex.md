@@ -8,7 +8,9 @@ terminals inside the sandbox, not on the Mac running AgentKernel.
 In the AgentKernel app on a Mac, open a running sandbox and choose
 **Open in Rex**, next to **Open in external terminal**. It works with
 Docker sandboxes created with SSH on, and with Apple container sandboxes.
-The app must be using its own local server.
+The app must be using its own local server. On other backends (Podman,
+Firecracker, Kubernetes, Nomad, Cloud Hypervisor, Hyperlight, OpenShell and
+hosted providers) it says why it can't open the sandbox yet.
 
 What it does:
 

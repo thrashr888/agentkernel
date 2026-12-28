@@ -1925,7 +1925,12 @@ impl VmManager {
                 .get_mut(name)
                 .ok_or_else(|| anyhow::anyhow!("Sandbox '{}' not found", name))?;
             state.ssh_enabled = enabled;
-            if !enabled && state.backend == Some(BackendType::Docker) {
+            if !enabled
+                && matches!(
+                    state.backend,
+                    Some(BackendType::Docker | BackendType::Podman)
+                )
+            {
                 state.ssh_host_port = None;
                 state.docker_ssh_launch = None;
             }
@@ -3416,6 +3421,13 @@ impl VmManager {
             self.sandboxes.insert(name.to_string(), pending);
         }
 
+        if backend == BackendType::Podman && config.ssh.is_some() {
+            // Never keep a port from an earlier start, even if this one fails.
+            let mut cleared = self.sandboxes[name].clone();
+            cleared.ssh_host_port = None;
+            self.save_sandbox(&cleared)?;
+            self.sandboxes.insert(name.to_string(), cleared);
+        }
         if backend == BackendType::Docker && config.ssh.is_some() {
             #[cfg(all(
                 target_os = "macos",
@@ -3703,15 +3715,19 @@ impl VmManager {
             let mut ssh_port = state
                 .ports
                 .iter()
-                .find(|p| p.container_port == 22)
+                .find(|p| is_tcp_ssh_mapping(p))
                 .and_then(|p| p.host_port);
 
             if let Some(launch) = &docker_ssh_launch {
                 ssh_port = Some(launch.port);
+            } else if ssh_port.is_none() && backend == BackendType::Podman {
+                // Podman publishes implicit SSH on 127.0.0.1 only. Accept exactly
+                // that, from a local Podman, or record no port at all.
+                ssh_port = podman_loopback_ssh_port(name);
             } else if ssh_port.is_none() {
-                // Query Docker for the auto-assigned host port
+                // Ask Docker for the auto-assigned host port
                 let container_name = format!("agentkernel-{}", name);
-                if let Ok(output) = std::process::Command::new("docker")
+                if let Ok(output) = std::process::Command::new(container_cli(backend))
                     .args(["port", &container_name, "22"])
                     .output()
                 {
@@ -3731,7 +3747,7 @@ impl VmManager {
                     s.ssh_host_port = Some(port);
                     ready_docker_ssh_launch = docker_ssh_launch;
                     // Also update the port mapping so it's visible in list/info
-                    if let Some(pm) = s.ports.iter_mut().find(|p| p.container_port == 22) {
+                    if let Some(pm) = s.ports.iter_mut().find(|p| is_tcp_ssh_mapping(p)) {
                         pm.host_port = Some(port);
                     }
                 }
@@ -5285,7 +5301,7 @@ impl VmManager {
             .get(name)
             .and_then(|state| state.backend)
             .unwrap_or(self.backend);
-        if backend == BackendType::Docker
+        if matches!(backend, BackendType::Docker | BackendType::Podman)
             && let Some(state) = self.sandboxes.get(name)
             && (state.docker_ssh_launch.is_some() || state.ssh_host_port.is_some())
         {
@@ -6405,13 +6421,8 @@ impl VmManager {
         // Reject unsupported setup before reading the vault, changing bindings, or
         // installing anything in the sandbox.
         let backend = state.backend.unwrap_or(self.backend);
-        if backend != BackendType::Docker
-            && !(cfg!(target_os = "macos") && backend == BackendType::Apple)
-        {
-            bail!(
-                "Open in Rex works with Docker and Apple sandboxes on macOS, not {} here.",
-                backend
-            );
+        if let Some(reason) = rex_unsupported_reason(backend, cfg!(target_os = "macos")) {
+            bail!("{reason}");
         }
         if backend == BackendType::Docker && !state.ssh_enabled {
             bail!("SSH is off for this Docker sandbox. Recreate the sandbox with SSH on.");
@@ -6783,6 +6794,197 @@ impl VmManager {
     }
 }
 
+/// The host port Podman published for this sandbox's sshd, only when Podman
+/// is local and reports exactly one `127.0.0.1:<port>` route for 22/tcp.
+fn podman_loopback_ssh_port(name: &str) -> Option<u16> {
+    let host_override = std::env::var("CONTAINER_HOST").unwrap_or_default();
+    let named = std::env::var("CONTAINER_CONNECTION").unwrap_or_default();
+    let machine_ports = running_podman_machine_ssh_ports();
+    let local = podman_uri_is_local(&host_override, &machine_ports)
+        && std::process::Command::new("podman")
+            .args([
+                "system",
+                "connection",
+                "list",
+                "--format",
+                "{{.Name}}\t{{.Default}}\t{{.URI}}",
+            ])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .is_some_and(|output| {
+                podman_effective_connection_is_local(
+                    &String::from_utf8_lossy(&output.stdout),
+                    &named,
+                    &machine_ports,
+                )
+            });
+    if !local {
+        eprintln!(
+            "Warning: Podman is using a connection that isn't on this machine, so no local SSH port is recorded."
+        );
+        return None;
+    }
+    let output = std::process::Command::new("podman")
+        .args(["port", &format!("agentkernel-{name}"), "22/tcp"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_loopback_port(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `127.0.0.1:<nonzero port>` as the only line, else `None`.
+fn parse_loopback_port(output: &str) -> Option<u16> {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let port: u16 = line.strip_prefix("127.0.0.1:")?.parse().ok()?;
+    (port != 0).then_some(port)
+}
+
+/// A Podman service URI on this machine: a Unix socket, or SSH to loopback at
+/// a running macOS podman machine's SSH port (it forwards published ports to
+/// 127.0.0.1). tcp:// and every other scheme are refused.
+fn podman_uri_is_local(uri: &str, machine_ssh_ports: &[u16]) -> bool {
+    if uri.is_empty() || uri.starts_with("unix://") {
+        return true;
+    }
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    // SSH counts only as the macOS podman machine: loopback, on the SSH port of
+    // a machine `podman machine list` reports running. Any other SSH endpoint,
+    // such as a user's forward to a remote daemon, can't be told apart.
+    if scheme != "ssh" {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let Some((host, port)) = host_port.rsplit_once(':') else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        && port
+            .parse::<u16>()
+            .is_ok_and(|port| machine_ssh_ports.contains(&port))
+}
+
+/// SSH ports of running podman machines on macOS. Empty elsewhere, so an SSH
+/// connection is never treated as local off macOS.
+fn running_podman_machine_ssh_ports() -> Vec<u16> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    std::process::Command::new("podman")
+        // JSON, not a Go template: on Podman 6.2 `{{.Port}}` prints 0.
+        .args(["machine", "list", "--format", "json"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_running_machine_ports(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_running_machine_ports(json: &str) -> Vec<u16> {
+    let Ok(serde_json::Value::Array(machines)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    machines
+        .iter()
+        .filter(|machine| machine.get("Running").and_then(serde_json::Value::as_bool) == Some(true))
+        .filter_map(|machine| machine.get("Port").and_then(serde_json::Value::as_u64))
+        .filter_map(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .collect()
+}
+
+/// The connection Podman will use (CONTAINER_CONNECTION if set, else the
+/// default) must be on this machine. No connections at all means native Podman.
+/// A name that isn't listed is refused.
+fn podman_effective_connection_is_local(
+    list: &str,
+    named: &str,
+    machine_ssh_ports: &[u16],
+) -> bool {
+    let mut rows = Vec::new();
+    for row in list.lines().filter(|row| !row.trim().is_empty()) {
+        let mut parts = row.split('\t');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(name), Some(default), Some(uri), None) => {
+                rows.push((name.trim(), default.trim(), uri.trim()));
+            }
+            // Output we can't read is refused, never taken as "no connections".
+            _ => return false,
+        }
+    }
+    if rows.is_empty() {
+        return named.is_empty();
+    }
+    let chosen = if named.is_empty() {
+        rows.iter().find(|(_, default, _)| *default == "true")
+    } else {
+        rows.iter().find(|(name, _, _)| *name == named)
+    };
+    chosen.is_some_and(|(_, _, uri)| podman_uri_is_local(uri, machine_ssh_ports))
+}
+
+/// A published SSH mapping: container port 22 over TCP.
+fn is_tcp_ssh_mapping(port: &crate::backend::PortMapping) -> bool {
+    port.container_port == 22 && port.protocol == crate::backend::PortProtocol::Tcp
+}
+
+/// Why Open in Rex can't run on this backend yet, in one plain sentence, or
+/// `None` when it can (issue #252).
+fn rex_unsupported_reason(backend: BackendType, macos: bool) -> Option<String> {
+    let why = match backend {
+        BackendType::Docker => return None,
+        BackendType::Apple if macos => return None,
+        BackendType::Apple => "Apple sandboxes only run on macOS",
+        BackendType::Podman => {
+            "Podman sandboxes keep SSH on this machine only, but AgentKernel can't yet prove \
+             which container answers that port or that the key proxy is reachable from it"
+        }
+        BackendType::Firecracker => {
+            "Firecracker sandboxes have no network card, so Rex can't reach SSH and the sandbox \
+             can't reach the key proxy"
+        }
+        BackendType::CloudHypervisor => {
+            "Cloud Hypervisor sandboxes have no SSH route from this machine yet"
+        }
+        BackendType::Hyperlight => {
+            "Hyperlight sandboxes run WebAssembly, with no shell or SSH server for Rex"
+        }
+        BackendType::Kubernetes => {
+            "Kubernetes sandboxes run in your cluster, and AgentKernel can't yet tunnel SSH and \
+             the key proxy to them"
+        }
+        BackendType::Nomad => {
+            "Nomad sandboxes run on your Nomad clients, and AgentKernel can't yet tunnel SSH and \
+             the key proxy to them"
+        }
+        BackendType::OpenShell => {
+            "OpenShell workspaces live on a remote gateway, and the key proxy runs on this machine"
+        }
+        BackendType::Daytona
+        | BackendType::Runloop
+        | BackendType::E2B
+        | BackendType::Modal
+        | BackendType::AgentComputer => {
+            "hosted sandboxes run on the provider's machines, and the key proxy runs on this one"
+        }
+    };
+    Some(format!("Open in Rex doesn't work here yet: {why}."))
+}
+
 fn container_cli(backend: BackendType) -> &'static str {
     match backend {
         BackendType::Podman => "podman",
@@ -6972,6 +7174,163 @@ fn default_proxy_listen_addr(backend: BackendType, is_macos: bool) -> std::net::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn podman_ssh_port_must_be_one_nonzero_loopback_route() {
+        assert_eq!(super::parse_loopback_port("127.0.0.1:34173\n"), Some(34173));
+        assert_eq!(super::parse_loopback_port("127.0.0.1:0\n"), None);
+        assert_eq!(super::parse_loopback_port("0.0.0.0:34173\n"), None);
+        assert_eq!(super::parse_loopback_port("[::]:34173\n"), None);
+        assert_eq!(
+            super::parse_loopback_port("127.0.0.1:34173\n0.0.0.0:34173\n"),
+            None
+        );
+        assert_eq!(
+            super::parse_loopback_port("127.0.0.1:34173\n127.0.0.1:34174\n"),
+            None
+        );
+        assert_eq!(super::parse_loopback_port("192.168.1.5:34173"), None);
+        assert_eq!(super::parse_loopback_port(""), None);
+        assert_eq!(super::parse_loopback_port("Error: no such container"), None);
+    }
+
+    #[test]
+    fn podman_connection_must_be_local() {
+        let machine = [60299];
+        assert!(super::podman_uri_is_local("", &[]));
+        assert!(super::podman_uri_is_local(
+            "unix:///run/podman/podman.sock",
+            &[]
+        ));
+        let mac = "ssh://core@127.0.0.1:60299/run/user/501/podman/podman.sock";
+        assert!(super::podman_uri_is_local(mac, &machine));
+        // Loopback SSH that isn't a running podman machine (e.g. a forward to a
+        // remote daemon), or any SSH off macOS (no machine ports), is refused.
+        assert!(!super::podman_uri_is_local(mac, &[]));
+        assert!(!super::podman_uri_is_local(
+            "ssh://core@127.0.0.1:2222/x",
+            &machine
+        ));
+        assert!(!super::podman_uri_is_local(
+            "ssh://core@127.0.0.1/x",
+            &machine
+        ));
+        assert!(!super::podman_uri_is_local(
+            "ssh://core@build.example.com:60299/run/podman.sock",
+            &machine
+        ));
+        assert!(!super::podman_uri_is_local(
+            "tcp://127.0.0.1:8080",
+            &machine
+        ));
+
+        let list = "podman-machine-default\ttrue\tssh://core@127.0.0.1:60299/run/user/501/podman/podman.sock\n\
+                    build\tfalse\tssh://root@10.0.0.4/run/podman.sock\n";
+        assert!(super::podman_effective_connection_is_local(
+            "", "", &machine
+        ));
+        assert!(!super::podman_effective_connection_is_local(
+            "", "build", &machine
+        ));
+        assert!(super::podman_effective_connection_is_local(
+            list, "", &machine
+        ));
+        assert!(!super::podman_effective_connection_is_local(list, "", &[]));
+        assert!(super::podman_effective_connection_is_local(
+            list,
+            "podman-machine-default",
+            &machine
+        ));
+        assert!(!super::podman_effective_connection_is_local(
+            list, "build", &machine
+        ));
+        assert!(!super::podman_effective_connection_is_local(
+            list, "missing", &machine
+        ));
+        let remote_default =
+            "local\tfalse\tssh://core@127.0.0.1:60299/x\nbuild\ttrue\tssh://root@10.0.0.4/x\n";
+        assert!(!super::podman_effective_connection_is_local(
+            remote_default,
+            "",
+            &machine
+        ));
+        assert!(!super::podman_effective_connection_is_local(
+            "garbage output\n",
+            "",
+            &machine
+        ));
+        assert!(!super::podman_effective_connection_is_local(
+            "a\tb\tc\td\n",
+            "",
+            &machine
+        ));
+    }
+
+    #[test]
+    fn running_machine_ports_come_from_running_machines_only() {
+        // Shape of `podman machine list --format json` on Podman 6.2.1 (M5).
+        let real = r#"[{"Name":"podman-machine-default*","Default":true,"Running":true,"Starting":false,"VMType":"libkrun","CPUs":6,"Memory":"4294967296","Port":60299,"RemoteUsername":"core","IdentityPath":"/Users/x/.local/share/containers/podman/machine/machine","UserModeNetworking":true}]"#;
+        assert_eq!(super::parse_running_machine_ports(real), vec![60299]);
+        let mixed = r#"[{"Running":true,"Port":60299},{"Running":false,"Port":50000},{"Running":true,"Port":0},{"Running":true}]"#;
+        assert_eq!(super::parse_running_machine_ports(mixed), vec![60299]);
+        assert!(super::parse_running_machine_ports("").is_empty());
+        assert!(super::parse_running_machine_ports("true\t60299").is_empty());
+    }
+
+    #[test]
+    fn ssh_route_ignores_udp_port_22() {
+        let udp = crate::backend::PortMapping::parse("5022:22/udp").unwrap();
+        let tcp = crate::backend::PortMapping::parse("2222:22").unwrap();
+        assert!(!super::is_tcp_ssh_mapping(&udp));
+        assert!(super::is_tcp_ssh_mapping(&tcp));
+        let ports = [udp, tcp];
+        assert_eq!(
+            ports
+                .iter()
+                .find(|p| super::is_tcp_ssh_mapping(p))
+                .and_then(|p| p.host_port),
+            Some(2222)
+        );
+    }
+
+    #[test]
+    fn open_in_rex_names_a_reason_for_every_unsupported_backend() {
+        use crate::backend::BackendType::*;
+        assert_eq!(super::rex_unsupported_reason(Docker, false), None);
+        assert_eq!(super::rex_unsupported_reason(Apple, true), None);
+        let all = [
+            Docker,
+            Podman,
+            Firecracker,
+            Apple,
+            Hyperlight,
+            CloudHypervisor,
+            Kubernetes,
+            Nomad,
+            Daytona,
+            Runloop,
+            E2B,
+            Modal,
+            AgentComputer,
+            OpenShell,
+        ];
+        for backend in all {
+            if matches!(backend, Docker) {
+                continue;
+            }
+            let reason = super::rex_unsupported_reason(backend, false)
+                .unwrap_or_else(|| panic!("{backend} should be refused off macOS"));
+            assert!(
+                reason.starts_with("Open in Rex doesn't work here yet: "),
+                "{reason}"
+            );
+            assert!(reason.ends_with('.') && !reason.ends_with(".."), "{reason}");
+        }
+        let firecracker = super::rex_unsupported_reason(Firecracker, true).unwrap();
+        assert!(firecracker.contains("no network card"), "{firecracker}");
+        let podman = super::rex_unsupported_reason(Podman, true).unwrap();
+        assert!(podman.contains("this machine only"), "{podman}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn builds_proxy_ca_bundle_without_an_existing_system_cert_directory() {
@@ -7070,8 +7429,8 @@ mod tests {
     #[tokio::test]
     async fn rex_preflight_does_not_bind_keys_on_unsupported_sandboxes() {
         for (backend, expected) in [
-            (BackendType::Podman, "not podman here"),
-            (BackendType::Firecracker, "not firecracker here"),
+            (BackendType::Podman, "Podman sandboxes keep SSH"),
+            (BackendType::Firecracker, "no network card"),
             (BackendType::Docker, "SSH is off"),
         ] {
             let temp = TempDir::new().unwrap();
